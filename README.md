@@ -1,56 +1,48 @@
 # LinuxIDM
 
-A Linux download manager built one feature at a time. The first milestone is a
-single HTTP or HTTPS transfer. Rust manages the file and byte stream. The
-installed curl executable handles HTTP, redirects and TLS.
+A Linux command-line download manager for a single HTTP or HTTPS file.
+The Rust engine uses Tokio and reqwest with rustls and system trust roots.
 
-## Run on Ubuntu 24.04
+## Run on Ubuntu
 
-Install `build-essential` and `curl` with apt, then follow the
-[official Rustup installer](https://rust-lang.org/tools/install/).
-Use stable Rust (1.85 or newer for the 2024 edition). From the repository root run
+Install `build-essential` and `ca-certificates` with apt and use a stable
+[Rustup toolchain](https://rust-lang.org/tools/install/). From the repository root run
 
 ```sh
 cd engine
+cargo fetch
+cargo run -- 'https://example.com/' example.html
+```
+
+The optional second argument selects the output file. Otherwise LinuxIDM uses
+the last URL path component or `download`. Quote URLs that contain shell
+characters. Use a destination directory you control on a filesystem that
+supports hard links. URLs provided on the command line may appear in shell
+history and process listings.
+
+## Transfer behavior
+
+- The terminal shows received bytes and average MiB/s. When the server
+  supplies a positive body length it also shows percentage and estimated
+  time remaining in minutes and seconds. Redirect stderr to hide progress.
+- The engine follows redirects, requires a final HTTP 200, and streams the
+  response into a buffered `.part` file. It checks known lengths, flushes
+  and syncs the file, then creates the final name using a hard link.
+- Existing files and partials are preserved. A failed transfer removes its
+  own partial file. A killed process can leave a partial behind. Inspect it
+  before moving it aside to retry. Resume and parallel transfers are pending.
+
+## Verify
+
+From `engine/` after fetching dependencies, run
+
+```sh
 cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo test --offline
-cargo run --offline -- https://example.com/ example.html
 ```
 
-The second argument is optional. The default filename comes from the last URL
-path component or falls back to `download`. Pick a directory you control on a
-filesystem that supports hard links. Use public URLs since curl receives the
-URL as a command-line argument.
-
-## Follow one transfer
-
-Read `engine/src/main.rs` starting with `copy_stream`.
-
-1. Rust borrows a 64 KiB array mutably so the reader can fill it.
-2. The reader reports how many bytes it supplied. Only that slice goes to
-   `write_all`. The same array is reused even for a multi-gigabyte download.
-3. When the pipe closes, `fetch` checks curl's exit status. A broken connection
-   can close the pipe just like a successful download.
-4. After syncing the file, `download` creates a hard link under the final name
-   and removes the temporary name. Both names refer to the same data, so this
-   step needs no second copy. Existing output and partial files are preserved.
-
-Ordinary transfer failures discard the new partial file. Killing the program
-can leave a `.part` file. Check it before moving it aside for a retry.
-Resume and parallel transfers are future milestones.
-
-## Progress and speed
-
-After each successful write, `copy_stream` calls `on_progress(total)`. The
-terminal displays at most four live updates per second and a final summary.
-Average speed is bytes written divided by elapsed seconds and by 1,048,576
-to convert to MiB/s. Redirecting stderr disables progress output.
-
-## First experiment
-
-In `copy_stream`, temporarily replace `&buffer[..count]` with `&buffer`.
-Predict the number of bytes written for a 65,539-byte input, then run
-`cargo test --offline copies_a_short_final_chunk` from `engine/`.
-Restore the slice and run the test again. What was left in the buffer after
-the final three bytes arrived?
+The HTTP integration test runs a temporary server on 127.0.0.1. It requires
+permission to bind a loopback socket. It exercises a rejected request, an
+unexpected partial response, a truncated body, a binary file and a chunked
+response without contacting a public download service.
