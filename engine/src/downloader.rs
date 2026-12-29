@@ -1,91 +1,250 @@
-use reqwest::{Client, StatusCode, Url};
+use crate::interrupt;
+use crate::partial::{Partial, Saved, fingerprint};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use std::io;
 use std::path::Path;
 use std::time::Duration;
-use tokio::fs::{self, File};
 use tokio::io::{AsyncWriteExt, BufWriter};
+
+type Progress<'a> = dyn FnMut(u64, Option<u64>, u64, bool) + 'a;
 
 pub async fn download(
     url: &str,
     output: &Path,
-    mut progress: impl FnMut(u64, Option<u64>, bool),
+    progress: impl FnMut(u64, Option<u64>, u64, bool),
+) -> io::Result<u64> {
+    download_with(url, output, progress, RequestBuilder::send).await
+}
+
+async fn download_with(
+    url: &str,
+    output: &Path,
+    mut progress: impl FnMut(u64, Option<u64>, u64, bool),
+    send: impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
 ) -> io::Result<u64> {
     let url = Url::parse(url)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| io::Error::other("expected an HTTP or HTTPS URL"))?;
-    if output.try_exists()? {
-        return Err(io::Error::other("destination already exists"));
-    }
-
-    let mut partial = output.as_os_str().to_owned();
-    partial.push(".part");
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&partial)
-        .await?;
-
-    let result = async {
-        let (bytes, size) = fetch(url, file, &mut progress).await?;
-        // Publish atomically even if another writer created the destination meanwhile.
-        fs::hard_link(&partial, output).await?;
-        progress(bytes, size, true);
-        Ok(bytes)
-    }
-    .await;
-    if let Err(error) = fs::remove_file(&partial).await {
-        eprintln!("Could not remove {partial:?}: {error}");
-    }
-    result
-}
-
-fn http_error(error: reqwest::Error) -> io::Error {
-    io::Error::other(error.without_url())
-}
-
-async fn fetch(
-    url: Url,
-    file: File,
-    progress: &mut impl FnMut(u64, Option<u64>, bool),
-) -> io::Result<(u64, Option<u64>)> {
     let client = Client::builder()
         .user_agent(concat!("LinuxIDM/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
         .build()
-        .map_err(http_error)?;
-    let mut response = client.get(url).send().await.map_err(http_error)?;
-    // A partial response cannot represent a successful full-file request.
-    let status = response.status();
-    if status != StatusCode::OK {
-        let reason = match status {
-            StatusCode::FORBIDDEN => "the server denied access",
-            StatusCode::UNAUTHORIZED => "authentication required",
-            StatusCode::NOT_FOUND => "file not found",
-            StatusCode::TOO_MANY_REQUESTS => "rate limited, try again later",
-            StatusCode::PARTIAL_CONTENT => "unexpected partial response",
-            _ => "expected a complete file response",
-        };
-        return Err(io::Error::other(format!("HTTP {status}: {reason}")));
+        .map_err(io::Error::other)?;
+    let mut part = Partial::open(&url, output)?;
+    let result = transfer(&client, &url, &mut part, &mut progress, send)
+        .await
+        .and_then(|(bytes, size, offset)| {
+            part.publish(output)?;
+            progress(bytes, size, offset, true);
+            Ok(bytes)
+        });
+    if result.is_err() && part.saved.is_some() && part.offset()? > 0 {
+        eprintln!("\nPartial file kept. Run the same command to resume.");
+    } else {
+        part.cleanup();
     }
+    result
+}
 
-    let size = response.content_length();
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut bytes = 0_u64;
-    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-        writer.write_all(&chunk).await?;
-        bytes += chunk.len() as u64;
-        progress(bytes, size, false);
+#[derive(Debug)]
+enum Failure {
+    Stop(io::Error),
+    Retry(io::Error, u64),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Stop(error)
     }
-    if let Some(expected) = size {
-        if expected != bytes {
-            return Err(io::Error::other(format!(
-                "received {bytes} of {expected} bytes"
-            )));
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        let transient = error.is_request()
+            || error.is_connect()
+            || error.is_timeout()
+            || error.is_body()
+            || error.is_decode();
+        let error = io::Error::other(error.without_url());
+        if transient {
+            Self::Retry(error, 0)
+        } else {
+            Self::Stop(error)
         }
     }
-    writer.flush().await?;
-    writer.get_ref().sync_all().await?;
-    Ok((bytes, size))
 }
+
+fn status_error(response: &Response) -> Failure {
+    let status = response.status();
+    let reason = match status {
+        StatusCode::FORBIDDEN => "the server denied access",
+        StatusCode::UNAUTHORIZED => "authentication required",
+        StatusCode::NOT_FOUND => "file not found",
+        StatusCode::TOO_MANY_REQUESTS => "rate limited",
+        StatusCode::PARTIAL_CONTENT => "unexpected partial response",
+        _ => "expected a complete file response",
+    };
+    let error = io::Error::other(format!("HTTP {status}: {reason}"));
+    if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+        match response.headers().get(RETRY_AFTER) {
+            None => return Failure::Retry(error, 0),
+            Some(value) => {
+                if let Some(delay @ 0..=60) = value.to_str().ok().and_then(|s| s.parse().ok()) {
+                    return Failure::Retry(error, delay);
+                }
+            }
+        }
+    }
+    Failure::Stop(error)
+}
+
+async fn transfer(
+    client: &Client,
+    url: &Url,
+    part: &mut Partial,
+    progress: &mut Progress<'_>,
+    mut send: impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
+) -> io::Result<(u64, Option<u64>, u64)> {
+    let mut retries = 0;
+    loop {
+        match attempt(client, url, part, progress, &mut send).await {
+            Ok(done) => return Ok(done),
+            Err(Failure::Retry(error, delay)) if retries < 3 => {
+                let seconds = delay.max(1 << retries);
+                retries += 1;
+                eprintln!("\n{error}. Retry {retries}/3 in {seconds}s.");
+                interrupt::wait(tokio::time::sleep(Duration::from_secs(seconds))).await?;
+            }
+            Err(Failure::Stop(e) | Failure::Retry(e, _)) => return Err(e),
+        }
+    }
+}
+
+fn request(client: &Client, url: &Url, resume: Option<(&Saved, u64)>) -> RequestBuilder {
+    let get = client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+    match resume {
+        Some((saved, offset)) => get
+            .header(RANGE, format!("bytes={offset}-"))
+            .header(IF_RANGE, &saved.etag),
+        None => get,
+    }
+}
+
+async fn attempt(
+    client: &Client,
+    url: &Url,
+    part: &mut Partial,
+    progress: &mut Progress<'_>,
+    send: &mut impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
+) -> Result<(u64, Option<u64>, u64), Failure> {
+    let offset = part.offset()?;
+    let resume = part
+        .saved
+        .as_ref()
+        .filter(|s| offset > 0 && s.size != Some(offset))
+        .map(|s| (s, offset));
+    let mut response = interrupt::wait(send(request(client, url, resume))).await??;
+    if resume.is_some() && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        // A 416 alone cannot prove the local file is complete.
+        response = interrupt::wait(send(request(client, url, None))).await??;
+        if response.status() != StatusCode::OK {
+            return Err(status_error(&response));
+        }
+    }
+    receive(response, part, resume.is_some(), progress).await
+}
+
+fn range_size(response: &Response, saved: &Saved, offset: u64) -> io::Result<u64> {
+    let invalid =
+        || io::Error::other("invalid resume response: file version or byte range changed");
+    let range = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes "))
+        .ok_or_else(invalid)?;
+    let (span, total) = range.split_once('/').ok_or_else(invalid)?;
+    let total: u64 = total.parse().map_err(|_| invalid())?;
+    if total <= offset
+        || span != format!("{offset}-{}", total - 1)
+        || saved.size.is_some_and(|size| size != total)
+        || response
+            .content_length()
+            .is_some_and(|n| n != total - offset)
+        || response
+            .headers()
+            .get(ETAG)
+            .is_some_and(|tag| tag != saved.etag.as_str())
+        || saved.target != fingerprint(response.url())
+    {
+        return Err(invalid());
+    }
+    Ok(total)
+}
+
+async fn receive(
+    mut response: Response,
+    part: &mut Partial,
+    requested_range: bool,
+    progress: &mut Progress<'_>,
+) -> Result<(u64, Option<u64>, u64), Failure> {
+    let (offset, size) = match response.status() {
+        StatusCode::OK => {
+            let tag = response.headers().get(ETAG).and_then(|h| h.to_str().ok());
+            let size = response.content_length();
+            if requested_range {
+                eprintln!("Server returned the full file. Restarting from zero.");
+            }
+            part.restart(response.url(), tag, size)?;
+            if part.saved.is_none() {
+                eprintln!("No strong ETag. Interrupted downloads will restart from zero.");
+            }
+            (0, size)
+        }
+        StatusCode::PARTIAL_CONTENT if requested_range => {
+            let offset = part.offset()?;
+            let saved = part
+                .saved
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing resume metadata"))?;
+            let total = range_size(&response, saved, offset)?;
+            eprintln!("Resuming at byte {offset} of {total}.");
+            (offset, Some(total))
+        }
+        _ => return Err(status_error(&response)),
+    };
+    progress(offset, size, offset, false);
+    let mut writer = BufWriter::with_capacity(64 * 1024, part.writer()?);
+    let mut bytes = offset;
+    let result: Result<(), Failure> = async {
+        while let Some(chunk) = interrupt::wait(response.chunk()).await?? {
+            if size.is_some_and(|n| chunk.len() as u64 > n - bytes) {
+                return Err(io::Error::other("response exceeded the expected size").into());
+            }
+            writer.write_all(&chunk).await?;
+            bytes += chunk.len() as u64;
+            progress(bytes, size, offset, false);
+        }
+        Ok(())
+    }
+    .await;
+    // Flush the last short chunk even after Ctrl+C or a dropped connection.
+    writer.flush().await?;
+    writer.get_ref().sync_data().await?;
+    result?;
+    if let Some(expected) = size {
+        if expected != bytes {
+            return Err(Failure::Retry(
+                io::Error::other(format!("received {bytes} of {expected} bytes")),
+                0,
+            ));
+        }
+    }
+    Ok((bytes, size, offset))
+}
+
+#[cfg(test)]
+mod tests;

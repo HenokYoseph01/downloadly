@@ -1,2 +1,3 @@
 /engine/target/
 *.part
+*.part.json

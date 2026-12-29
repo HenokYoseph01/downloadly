@@ -1,4 +1,6 @@
 mod downloader;
+mod interrupt;
+mod partial;
 mod progress;
 
 use std::env;
@@ -21,9 +23,13 @@ async fn main() -> ExitCode {
         None => Path::new(default_name(url)),
     };
 
+    if let Err(error) = interrupt::install() {
+        eprintln!("Could not set up Ctrl+C: {error}");
+        return ExitCode::FAILURE;
+    }
     let mut progress = progress::Progress::new();
-    let result = downloader::download(url, output, |bytes, size, finished| {
-        progress.update(bytes, size, finished);
+    let result = downloader::download(url, output, |bytes, size, offset, finished| {
+        progress.update(bytes, size, offset, finished);
     })
     .await;
     drop(progress);
@@ -34,6 +40,9 @@ async fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("{}: {error}", output.display());
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return ExitCode::from(130);
+            }
             ExitCode::FAILURE
         }
     }

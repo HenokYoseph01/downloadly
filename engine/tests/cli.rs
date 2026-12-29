@@ -17,35 +17,43 @@ fn run(dir: &Path, url: &str) -> Output {
 }
 
 fn serve(dir: &Path, response: Vec<u8>) -> Output {
+    serve_sequence(dir, vec![response]).0
+}
+
+fn serve_sequence(dir: &Path, responses: Vec<Vec<u8>>) -> (Output, Vec<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/file.txt", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(std::time::Instant::now() < deadline, "no HTTP request");
-                    thread::sleep(Duration::from_millis(10));
+        let mut requests = Vec::new();
+        for response in responses {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "no HTTP request");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
                 }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        for line in BufReader::new(&socket).lines() {
-            if line.unwrap().is_empty() {
-                break;
-            }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let headers = BufReader::new(&socket)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|line| !line.is_empty())
+                .collect();
+            requests.push(headers);
+            socket.write_all(&response).unwrap();
         }
-        socket.write_all(&response).unwrap();
+        requests
     });
     let output = run(dir, &url);
-    server.join().unwrap();
-    output
+    (output, server.join().unwrap())
 }
 
 #[test]
@@ -103,5 +111,22 @@ fn publishes_only_complete_http_downloads() {
     let result = serve(&dir, response.to_vec());
     assert!(result.status.success(), "{result:?}");
     assert_eq!(fs::read(&output).unwrap(), b"hello");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resumes_after_http_connection_drops() {
+    let dir = std::env::temp_dir().join(format!("linuxidm-drop-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (output, requests) = serve_sequence(&dir, vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"v1\"\r\n\r\nhe".to_vec(),
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/5\r\nETag: \"v1\"\r\n\r\nllo".to_vec(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let headers = requests[1].join("\n").to_ascii_lowercase();
+    assert!(headers.contains("range: bytes=2-"));
+    assert!(headers.contains("if-range: \"v1\""));
+    assert_eq!(fs::read(dir.join("file.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
