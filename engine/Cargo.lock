@@ -420,6 +420,7 @@ name = "linuxidm"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "libc",

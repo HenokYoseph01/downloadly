@@ -13,6 +13,12 @@ pub fn fingerprint(url: &Url) -> Vec<u8> {
     digest(&SHA256, url.as_str().as_bytes()).as_ref().to_vec()
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Segment {
+    pub written: u64,
+    pub hash: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Saved {
     source: Vec<u8>,
@@ -20,13 +26,15 @@ pub struct Saved {
     pub etag: String,
     pub size: Option<u64>,
     inode: u64,
+    #[serde(default)]
+    pub segments: Vec<Segment>,
 }
 
 pub struct Partial {
     path: PathBuf,
     sidecar: PathBuf,
     source: Vec<u8>,
-    file: File,
+    pub file: File,
     pub saved: Option<Saved>,
 }
 
@@ -44,6 +52,7 @@ impl Partial {
 
         let mut options = OpenOptions::new();
         options
+            .read(true)
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -131,6 +140,7 @@ impl Partial {
                 etag: tag.to_owned(),
                 size,
                 inode: self.file.metadata()?.ino(),
+                segments: Vec::new(),
             };
             let mut state = File::options()
                 .write(true)
@@ -142,6 +152,38 @@ impl Partial {
             state.sync_all()?;
         }
         Ok(())
+    }
+
+    pub fn segmented(&self) -> bool {
+        self.saved.as_ref().is_some_and(|s| !s.segments.is_empty())
+    }
+
+    // Commit the map only after its byte ranges are on disk. Readers see
+    // either the old checkpoint or the new one, never half a JSON document.
+    pub fn checkpoint(&mut self, segments: Vec<Segment>) -> io::Result<()> {
+        self.file.sync_data()?;
+        let saved = self
+            .saved
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing validator"))?;
+        saved.segments = segments;
+        let tmp = self
+            .sidecar
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        let mut state = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| {
+            state.write_all(&serde_json::to_vec(saved)?)?;
+            state.sync_all()?;
+            fs::rename(&tmp, &self.sidecar)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
 
     pub fn writer(&mut self) -> io::Result<tokio::fs::File> {
@@ -166,7 +208,7 @@ impl Partial {
     }
 }
 
-fn strong(tag: &str) -> bool {
+pub fn strong(tag: &str) -> bool {
     tag.len() >= 2
         && tag.starts_with('"')
         && tag.ends_with('"')

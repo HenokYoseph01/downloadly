@@ -1,3 +1,4 @@
+mod parallel;
 use crate::interrupt;
 use crate::partial::{Partial, Saved, fingerprint};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER};
@@ -12,16 +13,18 @@ type Progress<'a> = dyn FnMut(u64, Option<u64>, u64, bool) + 'a;
 pub async fn download(
     url: &str,
     output: &Path,
+    connections: usize,
     progress: impl FnMut(u64, Option<u64>, u64, bool),
 ) -> io::Result<u64> {
-    download_with(url, output, progress, RequestBuilder::send).await
+    download_with(url, output, connections, progress, RequestBuilder::send).await
 }
 
 async fn download_with(
     url: &str,
     output: &Path,
+    connections: usize,
     mut progress: impl FnMut(u64, Option<u64>, u64, bool),
-    send: impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
+    send: impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
 ) -> io::Result<u64> {
     let url = Url::parse(url)
         .ok()
@@ -34,13 +37,23 @@ async fn download_with(
         .build()
         .map_err(io::Error::other)?;
     let mut part = Partial::open(&url, output)?;
-    let result = transfer(&client, &url, &mut part, &mut progress, send)
-        .await
-        .and_then(|(bytes, size, offset)| {
-            part.publish(output)?;
-            progress(bytes, size, offset, true);
-            Ok(bytes)
-        });
+    let result = async {
+        if part.segmented() || (connections > 1 && part.saved.is_none()) {
+            if let Some(done) =
+                parallel::run(&client, &url, &mut part, connections, &mut progress, &send).await?
+            {
+                return Ok(done);
+            }
+            eprintln!("Using a single full download instead.");
+        }
+        transfer(&client, &url, &mut part, &mut progress, send).await
+    }
+    .await
+    .and_then(|(bytes, size, offset)| {
+        part.publish(output)?;
+        progress(bytes, size, offset, true);
+        Ok(bytes)
+    });
     if result.is_err() && part.saved.is_some() && part.offset()? > 0 {
         eprintln!("\nPartial file kept. Run the same command to resume.");
     } else {
@@ -61,6 +74,21 @@ impl From<io::Error> for Failure {
     }
 }
 
+// HTTP, DNS and TLS libraries can wrap failures in types other than io::Error.
+// Avoid printing nested URLs, which may include credentials or signed queries.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut messages = vec![error.to_string()];
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        let detail = source.to_string();
+        if !detail.is_empty() && !detail.contains("://") && !messages.contains(&detail) {
+            messages.push(detail);
+        }
+        cause = source.source();
+    }
+    messages.join(": ")
+}
+
 impl From<reqwest::Error> for Failure {
     fn from(error: reqwest::Error) -> Self {
         let transient = error.is_request()
@@ -68,7 +96,16 @@ impl From<reqwest::Error> for Failure {
             || error.is_timeout()
             || error.is_body()
             || error.is_decode();
-        let error = io::Error::other(error.without_url());
+        let phase = if error.is_timeout() {
+            "network timeout"
+        } else if error.is_connect() {
+            "connection failed"
+        } else if error.is_request() {
+            "request failed before receiving an HTTP response"
+        } else {
+            "transfer failed"
+        };
+        let error = io::Error::other(format!("{phase}: {}", error_chain(&error.without_url())));
         if transient {
             Self::Retry(error, 0)
         } else {
@@ -101,6 +138,18 @@ fn status_error(response: &Response) -> Failure {
     Failure::Stop(error)
 }
 
+async fn backoff(failure: Failure, retries: &mut u32) -> io::Result<()> {
+    match failure {
+        Failure::Retry(error, delay) if *retries < 3 => {
+            let seconds = delay.max(1 << *retries);
+            *retries += 1;
+            eprintln!("\n{error}. Retry {retries}/3 in {seconds}s.");
+            interrupt::wait(tokio::time::sleep(Duration::from_secs(seconds))).await
+        }
+        Failure::Stop(e) | Failure::Retry(e, _) => Err(e),
+    }
+}
+
 async fn transfer(
     client: &Client,
     url: &Url,
@@ -112,13 +161,7 @@ async fn transfer(
     loop {
         match attempt(client, url, part, progress, &mut send).await {
             Ok(done) => return Ok(done),
-            Err(Failure::Retry(error, delay)) if retries < 3 => {
-                let seconds = delay.max(1 << retries);
-                retries += 1;
-                eprintln!("\n{error}. Retry {retries}/3 in {seconds}s.");
-                interrupt::wait(tokio::time::sleep(Duration::from_secs(seconds))).await?;
-            }
-            Err(Failure::Stop(e) | Failure::Retry(e, _)) => return Err(e),
+            Err(failure) => backoff(failure, &mut retries).await?,
         }
     }
 }
@@ -144,7 +187,7 @@ async fn attempt(
     let resume = part
         .saved
         .as_ref()
-        .filter(|s| offset > 0 && s.size != Some(offset))
+        .filter(|s| s.segments.is_empty() && offset > 0 && s.size != Some(offset))
         .map(|s| (s, offset));
     let mut response = interrupt::wait(send(request(client, url, resume))).await??;
     if resume.is_some() && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -193,6 +236,9 @@ async fn receive(
 ) -> Result<(u64, Option<u64>, u64), Failure> {
     let (offset, size) = match response.status() {
         StatusCode::OK => {
+            if response.headers().contains_key(CONTENT_RANGE) {
+                return Err(io::Error::other("unexpected range in full response").into());
+            }
             let tag = response.headers().get(ETAG).and_then(|h| h.to_str().ok());
             let size = response.content_length();
             if requested_range {

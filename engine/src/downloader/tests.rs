@@ -59,7 +59,7 @@ async fn resumes_after_reopening_and_publishes_exact_bytes() {
             .unwrap()
             .contains("secret")
     );
-    let result = download_with(URL, &f.output(), ignore, async |builder| {
+    let result = download_with(URL, &f.output(), 1, ignore, async |builder| {
         let req = builder.build().unwrap();
         assert_eq!(req.headers()[RANGE], "bytes=2-");
         assert_eq!(req.headers()[IF_RANGE], TAG);
@@ -88,7 +88,7 @@ async fn never_appends_mismatched_data() {
         ("bytes 2-4/6", TAG),
         ("bytes 2-4/5", "\"v2\""),
     ] {
-        let result = download_with(URL, &f.output(), ignore, async |_| {
+        let result = download_with(URL, &f.output(), 1, ignore, async |_| {
             Ok(response(206)
                 .header(CONTENT_RANGE, range)
                 .header(ETAG, tag)
@@ -108,12 +108,12 @@ async fn full_response_replaces_old_bytes_even_after_416() {
     for reject_range in [false, true] {
         let f = Fixture::new();
         f.seed().await;
-        let mut calls = 0;
-        download_with(URL, &f.output(), ignore, async |builder| {
+        let calls = std::cell::Cell::new(0);
+        download_with(URL, &f.output(), 1, ignore, async |builder| {
             let req = builder.build().unwrap();
-            assert_eq!(req.headers().contains_key(RANGE), calls == 0);
-            calls += 1;
-            if reject_range && calls == 1 {
+            assert_eq!(req.headers().contains_key(RANGE), calls.get() == 0);
+            calls.set(calls.get() + 1);
+            if reject_range && calls.get() == 1 {
                 return Ok(response(416).body("").unwrap().into());
             }
             Ok(response(200)
@@ -133,14 +133,14 @@ async fn retries_are_bounded_and_permanent_errors_stop_immediately() {
     for (status, expected) in [(403, 1), (503, 4)] {
         let f = Fixture::new();
         let start = tokio::time::Instant::now();
-        let mut calls = 0;
-        let result = download_with(URL, &f.output(), ignore, async |_| {
-            calls += 1;
+        let calls = std::cell::Cell::new(0);
+        let result = download_with(URL, &f.output(), 1, ignore, async |_| {
+            calls.set(calls.get() + 1);
             Ok(response(status).body("").unwrap().into())
         })
         .await;
         assert!(result.is_err());
-        assert_eq!(calls, expected);
+        assert_eq!(calls.get(), expected);
         assert_eq!(start.elapsed().as_secs(), if status == 503 { 7 } else { 0 });
         assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
     }
@@ -166,6 +166,7 @@ async fn interrupt_flushes_buffered_bytes() {
     let result = download_with(
         URL,
         &f.output(),
+        1,
         |bytes, _, _, _| {
             if bytes > 0 {
                 // SAFETY: signal the current thread after installing the handler.
@@ -215,11 +216,11 @@ impl http_body::Body for DroppedBody {
 async fn dropped_body_resumes_only_with_strong_validator() {
     for tag in [TAG, "W/\"v1\""] {
         let f = Fixture::new();
-        let mut calls = 0;
-        download_with(URL, &f.output(), ignore, async |builder| {
-            calls += 1;
+        let calls = std::cell::Cell::new(0);
+        download_with(URL, &f.output(), 1, ignore, async |builder| {
+            calls.set(calls.get() + 1);
             let req = builder.build().unwrap();
-            if calls == 1 {
+            if calls.get() == 1 {
                 let body = reqwest::Body::wrap(DroppedBody(false));
                 return Ok(response(200).header(ETAG, tag).body(body).unwrap().into());
             }
@@ -239,7 +240,32 @@ async fn dropped_body_resumes_only_with_strong_validator() {
         })
         .await
         .unwrap();
-        assert_eq!(calls, 2);
+        assert_eq!(calls.get(), 2);
         assert_eq!(fs::read(f.output()).unwrap(), b"hello");
     }
+}
+
+mod segments;
+
+#[test]
+fn shows_non_io_causes_without_nested_urls() {
+    #[derive(Debug)]
+    struct Wrapped(&'static str, Option<Box<Wrapped>>);
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as &dyn std::error::Error)
+        }
+    }
+    let cause = Wrapped("connection closed before message completed", None);
+    let nested = Wrapped(URL, Some(Box::new(cause)));
+    let outer = Wrapped("error sending request", Some(Box::new(nested)));
+    assert_eq!(
+        error_chain(&outer),
+        "error sending request: connection closed before message completed"
+    );
 }

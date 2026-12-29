@@ -22,6 +22,16 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
+pub fn check() -> io::Result<()> {
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "download interrupted",
+        ));
+    }
+    Ok(())
+}
+
 // Only cancel network waits and backoff. Keep disk writes and cleanup intact.
 pub async fn wait<T>(operation: impl Future<Output = T>) -> io::Result<T> {
     tokio::select! {
