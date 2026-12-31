@@ -1,3 +1,6 @@
 /engine/target/
 *.part
 *.part.json
+
+/desktop/target/
+/desktop/gen/

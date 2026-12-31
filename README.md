@@ -1,9 +1,42 @@
 # LinuxIDM
 
-A Linux command-line HTTP and HTTPS download manager with a persistent SQLite queue.
-The Rust engine uses Tokio and reqwest with rustls and system trust roots.
+A Linux HTTP and HTTPS download manager with a Tauri desktop window, CLI and
+background service. They share a persistent SQLite queue. The Rust engine
+uses Tokio and reqwest with rustls and system trust roots.
 
-## Run on Ubuntu
+## Desktop app
+
+![LinuxIDM desktop preview with example downloads](desktop/preview.png)
+
+The preview uses sample jobs. The app reads your actual queue and never
+starts it just because you opened the window.
+
+On Ubuntu 24.04, use stable Rust from [rustup](https://rustup.rs/) and run
+these commands from the repository root.
+
+```sh
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ca-certificates xdg-utils zenity
+cargo run --locked --manifest-path desktop/Cargo.toml
+```
+
+The window embeds its HTML, CSS, JavaScript, icons and Inter font. Rebuild
+after editing `desktop/ui/`. No frontend server is required. For an existing
+debug build, launch `./desktop/target/debug/linuxidm-desktop` directly.
+
+- **New download** (Ctrl+N) takes a direct HTTP or HTTPS link. Confirm the
+  suggested filename, destination, connection count and priority. The folder
+  picker uses Zenity. You can also type an existing absolute folder path.
+- **Start service** processes the queued jobs, including jobs added from the
+  CLI. The default limit is two active files. Close the window to leave the
+  service running, or use the service button at the bottom left to stop it.
+- **Search** (Ctrl+K) filters filenames. The sidebar filters statuses or file
+  types. The chart shows up to 60 seconds of speed measurements from this
+  window. Speed and time remaining are estimates from recorded byte counts.
+- Use a row's controls to pause, resume or retry. Click the filename or
+  three dots to inspect details, open its folder or cancel the job.
+  For expired URLs, use [the refresh command](#replace-an-expired-url).
+
+## Command line on Ubuntu
 
 Install `build-essential` and `ca-certificates` with apt and use a stable
 [Rustup toolchain](https://rust-lang.org/tools/install/). From the repository root run
@@ -262,6 +295,10 @@ uncheckpointed bytes again. On restart, the saved layout stays fixed and
   temporary files. An abrupt shutdown may leave files to inspect manually.
 
 ## Verify
+
+The desktop crate has its own lockfile. Run `cargo test --locked
+--manifest-path desktop/Cargo.toml` from the repository root to check
+offline job controls and the shared queue.
 
 From `engine/` after fetching dependencies, run
 

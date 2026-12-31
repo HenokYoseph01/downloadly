@@ -1,10 +1,9 @@
-mod daemon;
 mod progress;
 
-use daemon::{Reply, Request};
+use linuxidm::daemon::{self, Reply, Request, state_dir};
 use std::env;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use linuxidm::{DownloadManager, MAX_CONNECTIONS, ManagerError, Result, Status};
@@ -17,15 +16,6 @@ const HELP: &str = "Usage:
   linuxidm list | queue | history
   linuxidm refresh ID NEW_URL
   linuxidm pause ID | resume ID | cancel ID | errors ID";
-
-fn state_dir() -> Result<PathBuf> {
-    let base = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .ok_or_else(|| ManagerError::Invalid("set HOME or XDG_STATE_HOME".into()))?;
-    Ok(base.join("linuxidm"))
-}
 
 fn parse_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,

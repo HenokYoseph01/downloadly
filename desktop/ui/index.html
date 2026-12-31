@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>LinuxIDM</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><img src="logo.svg" width="35" height="35" alt="" /> LinuxIDM</div>
+      <nav aria-label="Downloads">
+        <h2>Library</h2>
+        <div id="library"></div>
+        <h2>File types</h2>
+        <div id="types"></div>
+      </nav>
+      <button id="service" title="Manage background service">
+        <i></i><span>Connecting…</span><span data-icon="settings"></span>
+      </button>
+    </aside>
+    <main>
+      <header>
+        <h1>Downloads</h1>
+        <label class="search"
+          ><span data-icon="search"></span
+          ><input type="search" placeholder="Search downloads" aria-label="Search downloads" /><kbd
+            >Ctrl K</kbd
+          ></label
+        >
+        <button class="primary" id="new"><span data-icon="plus"></span> New download</button>
+      </header>
+      <section class="activity" aria-label="Download activity">
+        <div class="rate">
+          <div class="speed-label"><span data-icon="activity"></span> Download speed</div>
+          <div class="speed"><b id="speed">0.00</b> <span id="unit">MB/s</span></div>
+          <div id="summary">No active downloads</div>
+        </div>
+        <div class="chart">
+          <svg viewBox="0 0 600 100" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
+                <stop stop-color="#54ecc1" stop-opacity=".30" />
+                <stop offset="1" stop-color="#54ecc1" stop-opacity=".01" />
+              </linearGradient>
+            </defs>
+            <path
+              d="M0 10H600M0 37H600M0 64H600M0 91H600"
+              stroke="#ffffff18"
+              stroke-dasharray="3 5"
+              fill="none"
+            />
+            <path id="fill" fill="url(#area)" />
+            <path
+              id="line"
+              stroke="#52e6bb"
+              stroke-width="2"
+              vector-effect="non-scaling-stroke"
+              fill="none"
+            />
+          </svg>
+          <i id="point"></i><span>60s ago</span><span>Now</span>
+        </div>
+      </section>
+      <div id="offline" hidden>
+        <span>The background service is stopped. New downloads will wait in the queue.</span
+        ><button id="start">Start service</button>
+      </div>
+      <div class="tools">
+        <h3 id="heading">All downloads</h3>
+        <span id="count"></span>
+        <label class="sort"
+          ><span data-icon="sort"></span><span id="order">Newest first</span
+          ><span data-icon="down"></span>
+          <select id="sort" aria-label="Sort downloads">
+            <option value="new">Newest first</option>
+            <option value="old">Oldest first</option>
+            <option value="size">Largest first</option>
+            <option value="name">File name</option>
+            <option value="priority">Priority</option>
+          </select>
+        </label>
+      </div>
+      <section class="table" aria-label="Downloads">
+        <div class="head row">
+          <div>File name</div>
+          <div>Progress</div>
+          <div>Speed</div>
+          <div>Time left</div>
+          <div></div>
+        </div>
+        <div id="list"></div>
+        <div id="empty" hidden>
+          <div class="empty-art" data-icon="tray"></div>
+          <h3></h3>
+          <p></p>
+          <button id="empty-action"></button>
+        </div>
+      </section>
+    </main>
+    <dialog id="add">
+      <form id="form">
+        <div class="dialog-title">
+          <h3>New download</h3>
+          <button class="icon close" type="button" aria-label="Close" data-icon="x"></button>
+        </div>
+        <label
+          >Download URL<input
+            id="url"
+            type="url"
+            placeholder="https://example.com/file.zip"
+            required
+            autofocus
+        /></label>
+        <label>File name<input id="filename" required placeholder="file.zip" /></label>
+        <div class="destination">
+          <label>Save to<input id="folder" required placeholder="/home/user/Downloads" /></label>
+          <button
+            type="button"
+            id="browse"
+            aria-label="Choose a folder"
+            title="Choose a folder"
+            data-icon="folder"
+          ></button>
+        </div>
+        <div class="pair">
+          <label
+            >Connections<input id="connections" type="number" required min="1" max="16" value="1"
+          /></label>
+          <label
+            >Priority<select id="priority">
+              <option value="5">High</option>
+              <option selected value="0">Normal</option>
+              <option value="-5">Low</option>
+            </select></label
+          >
+        </div>
+        <p id="notice"></p>
+        <footer>
+          <button class="close" type="button">Cancel</button
+          ><button id="submit" class="primary">Add to queue</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="info">
+      <div class="dialog-title">
+        <h3></h3>
+        <button class="icon close" aria-label="Close" data-icon="x"></button>
+      </div>
+      <div id="details"></div>
+      <footer></footer>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

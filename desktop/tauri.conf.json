@@ -1,0 +1,17 @@
+{
+  "productName": "LinuxIDM",
+  "version": "0.1.0",
+  "identifier": "org.linuxidm.desktop",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "label": "main", "title": "LinuxIDM", "width": 1190, "height": 780,
+      "minWidth": 750, "minHeight": 560, "center": true, "theme": "Dark"
+    }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icon.png"] }
+}

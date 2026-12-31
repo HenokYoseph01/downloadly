@@ -1,7 +1,7 @@
 //! One newline-delimited JSON request per local connection. Only the process
 //! holding daemon.lock may bind, replace or remove the socket.
+use crate::{DownloadManager, Job, ManagerError, Result};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use linuxidm::{DownloadManager, Job, ManagerError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -15,6 +15,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
+pub fn state_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .ok_or_else(|| ManagerError::Invalid("set HOME or XDG_STATE_HOME".into()))?;
+    Ok(base.join("linuxidm"))
+}
+
 const SOCKET: &str = "control.sock";
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_REPLY: u64 = 32 * 1024 * 1024;
@@ -26,7 +35,7 @@ pub enum Request {
     Stop,
     Add {
         url: String,
-        #[serde(with = "linuxidm::wire_path")]
+        #[serde(with = "crate::wire_path")]
         output: PathBuf,
         connections: usize,
         priority: i32,

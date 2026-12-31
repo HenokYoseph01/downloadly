@@ -1,4 +1,5 @@
 //! LinuxIDM transfer engine and persistent download manager.
+pub mod daemon;
 mod downloader;
 mod interrupt;
 mod manager;
