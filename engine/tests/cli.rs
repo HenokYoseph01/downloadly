@@ -9,6 +9,7 @@ use std::time::Duration;
 fn run(dir: &Path, url: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_linuxidm"))
         .current_dir(dir)
+        .env("XDG_STATE_HOME", dir)
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
         .arg(url)
@@ -73,7 +74,7 @@ fn refuses_existing_files_before_connecting() {
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
         fs::remove_file(path).unwrap();
     }
-    fs::remove_dir(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -127,6 +128,6 @@ fn resumes_after_http_connection_drops() {
     assert!(headers.contains("range: bytes=2-"));
     assert!(headers.contains("if-range: \"v1\""));
     assert_eq!(fs::read(dir.join("file.txt")).unwrap(), b"hello");
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     fs::remove_dir_all(dir).unwrap();
 }

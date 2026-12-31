@@ -57,14 +57,14 @@ impl RequestGate {
     }
 }
 
-struct Version {
-    size: u64,
-    tag: String,
-    target: Url,
+pub(super) struct Version {
+    pub size: u64,
+    pub tag: String,
+    pub target: Url,
 }
 
 // Probe actual range behavior. Accept-Ranges alone is neither necessary nor sufficient.
-async fn probe(response: Response) -> Result<Option<Version>, Failure> {
+pub(super) async fn probe(response: Response) -> Result<Option<Version>, Failure> {
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return match response.status().as_u16() {
             400 | 416 | 501 => Ok(None),
@@ -101,7 +101,7 @@ async fn probe(response: Response) -> Result<Option<Version>, Failure> {
     Ok((bytes == 1).then_some(version))
 }
 
-fn spans(size: u64, count: usize) -> Vec<Range<u64>> {
+pub(super) fn spans(size: u64, count: usize) -> Vec<Range<u64>> {
     let boundary = |i: usize| ((size as u128 * i as u128) / count as u128) as u64;
     (0..count).map(|i| boundary(i)..boundary(i + 1)).collect()
 }

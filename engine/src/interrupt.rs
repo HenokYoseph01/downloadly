@@ -2,6 +2,14 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+tokio::task_local! {
+    pub(crate) static JOB_STOP: std::cell::Cell<bool>;
+}
+
+fn stopped() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed) || JOB_STOP.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_interrupt(_: libc::c_int) {
@@ -23,7 +31,7 @@ pub fn install() -> io::Result<()> {
 }
 
 pub fn check() -> io::Result<()> {
-    if INTERRUPTED.load(Ordering::Relaxed) {
+    if stopped() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "download interrupted",
@@ -37,7 +45,7 @@ pub async fn wait<T>(operation: impl Future<Output = T>) -> io::Result<T> {
     tokio::select! {
         biased;
         _ = async {
-            while !INTERRUPTED.load(Ordering::Relaxed) {
+            while !stopped() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         } => Err(io::Error::new(io::ErrorKind::Interrupted, "download interrupted")),

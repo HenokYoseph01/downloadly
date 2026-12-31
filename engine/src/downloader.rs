@@ -1,6 +1,8 @@
 mod parallel;
+mod refresh;
 use crate::interrupt;
 use crate::partial::{Partial, Saved, fingerprint};
+pub(crate) use refresh::verify;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use std::io;
@@ -16,7 +18,19 @@ pub async fn download(
     connections: usize,
     progress: impl FnMut(u64, Option<u64>, u64, bool),
 ) -> io::Result<u64> {
+    if !(1..=crate::MAX_CONNECTIONS).contains(&connections) {
+        return Err(io::Error::other("invalid connection limit"));
+    }
     download_with(url, output, connections, progress, RequestBuilder::send).await
+}
+
+fn client() -> io::Result<Client> {
+    Client::builder()
+        .user_agent(concat!("LinuxIDM/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(io::Error::other)
 }
 
 async fn download_with(
@@ -30,12 +44,7 @@ async fn download_with(
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| io::Error::other("expected an HTTP or HTTPS URL"))?;
-    let client = Client::builder()
-        .user_agent(concat!("LinuxIDM/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = client()?;
     let mut part = Partial::open(&url, output)?;
     let result = async {
         if part.segmented() || (connections > 1 && part.saved.is_none()) {
@@ -241,10 +250,10 @@ async fn receive(
             }
             let tag = response.headers().get(ETAG).and_then(|h| h.to_str().ok());
             let size = response.content_length();
+            part.restart(response.url(), tag, size)?;
             if requested_range {
                 eprintln!("Server returned the full file. Restarting from zero.");
             }
-            part.restart(response.url(), tag, size)?;
             if part.saved.is_none() {
                 eprintln!("No strong ETag. Interrupted downloads will restart from zero.");
             }

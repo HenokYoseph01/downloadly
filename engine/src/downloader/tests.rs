@@ -25,7 +25,7 @@ impl Fixture {
         self.0.join("file")
     }
 
-    async fn seed(&self) {
+    async fn seed(&self) -> Partial {
         let url = Url::parse(URL).unwrap();
         let mut part = Partial::open(&url, &self.output()).unwrap();
         part.restart(&url, Some(TAG), Some(5)).unwrap();
@@ -33,6 +33,7 @@ impl Fixture {
         file.write_all(b"he").await.unwrap();
         file.flush().await.unwrap();
         assert!(Partial::open(&url, &self.output()).is_err());
+        part
     }
 }
 
@@ -75,6 +76,29 @@ async fn resumes_after_reopening_and_publishes_exact_bytes() {
     assert_eq!(result, 5);
     assert_eq!(fs::read(f.output()).unwrap(), b"hello");
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn interrupted_refresh_reopens_with_the_url_committed_in_sqlite() {
+    let f = Fixture::new();
+    let mut part = f.seed().await;
+    let old = Url::parse(URL).unwrap();
+    let new = Url::parse("https://example.org/file?secret=replacement").unwrap();
+    let new_tag = "\"v2\"";
+    part.stage_refresh(&new, &new, new_tag.into(), 5).unwrap();
+    drop(part);
+
+    // Simulate reopening before or after the database commit, without compaction.
+    for (url, tag) in [(&old, TAG), (&new, new_tag)] {
+        let reopened = Partial::existing(url, &f.output()).unwrap();
+        assert_eq!(reopened.offset().unwrap(), 2);
+        assert_eq!(reopened.saved.unwrap().etag, tag);
+    }
+    let unrelated = Url::parse("https://example.org/unrelated").unwrap();
+    assert!(Partial::existing(&unrelated, &f.output()).is_err());
+    let metadata = fs::read_to_string(f.0.join("file.part.json")).unwrap();
+    assert!(!metadata.contains("secret"));
+    assert_eq!(fs::read(f.0.join("file.part")).unwrap(), b"he");
 }
 
 #[tokio::test]

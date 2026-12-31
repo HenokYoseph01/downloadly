@@ -1,6 +1,6 @@
 # LinuxIDM
 
-A Linux command-line download manager for a single HTTP or HTTPS file.
+A Linux command-line HTTP and HTTPS download manager with a persistent SQLite queue.
 The Rust engine uses Tokio and reqwest with rustls and system trust roots.
 
 ## Run on Ubuntu
@@ -19,6 +19,85 @@ the last URL path component or `download`. Quote URLs that contain shell
 characters. Use a destination directory you control on a filesystem that
 supports hard links. URLs provided on the command line may appear in shell
 history and process listings.
+
+## Manage downloads
+
+The original URL command starts immediately and records its result in history.
+Use `add` to queue work without starting it. These commands run from `engine/`.
+
+```sh
+cargo run -- add 'https://example.com/' first.html
+cargo run -- add 'https://example.org/' second.html --priority 5
+cargo run -- queue
+cargo run -- run --jobs 2
+cargo run -- history
+```
+
+The foreground runner takes the highest priority first, breaking ties by
+oldest job ID. Priority defaults to 0. A runner handles up to two files at a
+time by default. Set `--jobs` from 1 to 16 to change that limit. Each file
+has its own `--connections` limit. A failed job frees its slot and the runner
+continues until the queue is empty. It returns a failure code if any job failed.
+Queued jobs persist while the runner is closed.
+
+In a second terminal, use the numeric ID shown by `list` in place of 1.
+
+```sh
+cargo run -- list
+cargo run -- pause 1
+cargo run -- resume 1
+cargo run -- cancel 1
+cargo run -- errors 1
+```
+
+- `list` shows all jobs and their latest byte counts. `queue` shows waiting
+  jobs. `history` shows completed, failed and cancelled jobs.
+- `pause` stops a queued or running job. Wait for `Paused` before resuming.
+  `resume` runs a queued, paused or failed job immediately in that terminal.
+- `cancel` closes a job permanently. It leaves any resumable partial files in
+  place. Completed downloads are never removed by the manager.
+- Ctrl+C stops the foreground runner and pauses active transfers. After a
+  worker crash, reopening the manager marks abandoned jobs paused. A file
+  without a strong validator must restart at zero.
+- `errors` lists past failed attempts with Unix timestamps. A later successful
+  retry preserves those errors under the same ID.
+
+### Replace an expired URL
+
+For a paused or failed job with a partial file, obtain a fresh direct link to
+the same file. Keep the original output name and both partial files in place.
+From `engine/`, replace the example ID and URL below.
+
+```sh
+cargo run -- refresh 6 'https://example.org/new-download-link'
+```
+
+LinuxIDM checks the known total size and requires range support and a strong
+ETag on the replacement. It downloads every saved byte range again to compare
+with the local file, skipping gaps in segmented files. **This verification
+uses bandwidth equal to the saved bytes.** Together with the remaining bytes,
+expect roughly a full file transfer. Verification streams through a small
+buffer and does not create a second copy.
+
+If verification fails, the original URL and partial files remain intact.
+On success LinuxIDM updates the same job and immediately resumes its missing
+ranges. If the new link later stops serving that version, the engine keeps the
+partial data instead of truncating it. Use `resume 6` to retry a temporary
+failure or `refresh 6` with another fresh link if necessary.
+
+### Storage and library
+
+The database is `$XDG_STATE_HOME/linuxidm/downloads.sqlite3`, defaulting to
+`~/.local/state/linuxidm/downloads.sqlite3`. Newly created state directories
+and databases are private to the user. Paths are stored as absolute paths.
+Unfinished and failed jobs keep the full URL in plaintext for retries, which
+may include signed query parameters. Completing or cancelling clears the full
+URL from the row. History retains the source without user credentials, query
+parameters or fragments. Use a private state directory.
+
+`engine/src/lib.rs` exports `DownloadManager`, `Job`, `Status` and the underlying
+`download` function. Library users choose the state directory by passing it
+to `DownloadManager::open`. The CLI installs the Ctrl+C handler separately.
 
 ## Parallel downloads
 
@@ -58,7 +137,7 @@ python3 benchmark.py 'https://proof.ovh.net/files/100Mb.dat'
 For a synthetic test with a simulated 8 MiB/s limit per request, run
 
 ```sh
-cargo test --offline --bin linuxidm benchmark_connections -- --ignored --nocapture
+cargo test --offline --lib benchmark_connections -- --ignored --nocapture
 ```
 
 ## Interrupt and resume
@@ -111,5 +190,5 @@ cargo test --offline
 The CLI HTTP tests use a temporary server on 127.0.0.1. They exercise error
 responses, truncated bodies, binary and chunked downloads and retrying a
 dropped connection. In an environment that blocks local sockets, run
-`cargo test --offline --bin linuxidm` for in-memory HTTP tests, including
+`cargo test --offline --lib` for in-memory HTTP tests, including
 resume after reopening, a simulated connection reset and SIGINT handling.

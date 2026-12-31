@@ -1,0 +1,13 @@
+//! LinuxIDM transfer engine and persistent download manager.
+mod downloader;
+mod interrupt;
+mod manager;
+mod partial;
+mod store;
+
+pub use downloader::download;
+pub use interrupt::install as install_interrupt_handler;
+pub use manager::{DownloadManager, QueueReport};
+pub use store::{Job, ManagerError, Result, Status};
+
+pub const MAX_CONNECTIONS: usize = 16;

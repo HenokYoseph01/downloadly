@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-// Never persist signed URLs or credentials. A redirect target can change
+// Sidecars omit URLs and credentials. A redirect target can change
 // independently of the original URL, and ETags are scoped to a resource.
 pub fn fingerprint(url: &Url) -> Vec<u8> {
     digest(&SHA256, url.as_str().as_bytes()).as_ref().to_vec()
@@ -19,7 +19,7 @@ pub struct Segment {
     pub hash: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Saved {
     source: Vec<u8>,
     pub target: Vec<u8>,
@@ -28,6 +28,18 @@ pub struct Saved {
     inode: u64,
     #[serde(default)]
     pub segments: Vec<Segment>,
+    #[serde(default)]
+    refreshed: bool,
+}
+
+// A worker killed before headers arrive can leave a .part without any
+// validator. Only restart such a file if we can still prove its ownership.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Metadata {
+    Switching { old: Box<Saved>, new: Box<Saved> },
+    Resumable(Saved),
+    Pending { pending_source: Vec<u8>, inode: u64 },
 }
 
 pub struct Partial {
@@ -40,6 +52,14 @@ pub struct Partial {
 
 impl Partial {
     pub fn open(url: &Url, output: &Path) -> io::Result<Self> {
+        Self::open_inner(url, output, true)
+    }
+
+    pub fn existing(url: &Url, output: &Path) -> io::Result<Self> {
+        Self::open_inner(url, output, false)
+    }
+
+    fn open_inner(url: &Url, output: &Path, create: bool) -> io::Result<Self> {
         if output.try_exists()? {
             return Err(io::Error::other("destination already exists"));
         }
@@ -56,12 +76,21 @@ impl Partial {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let (file, existing) = match options.create_new(true).open(&path) {
-            Ok(file) => (file, false),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                (options.create_new(false).open(&path)?, true)
+        let (file, existing) = if !create {
+            (
+                options.open(&path).map_err(|e| {
+                    io::Error::new(e.kind(), format!("cannot open saved partial file: {e}"))
+                })?,
+                true,
+            )
+        } else {
+            match options.create_new(true).open(&path) {
+                Ok(file) => (file, false),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    (options.create_new(false).open(&path)?, true)
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         // SAFETY: the file owns this live descriptor throughout the call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -89,21 +118,53 @@ impl Partial {
             if !state.metadata()?.is_file() || state.metadata()?.len() > 65536 {
                 return Err(invalid());
             }
-            let saved: Saved = serde_json::from_reader(state).map_err(|_| invalid())?;
-            if saved.source != source
-                || saved.inode != meta.ino()
-                || !strong(&saved.etag)
-                || saved.size.is_some_and(|n| meta.len() > n)
-            {
-                return Err(invalid());
+            let metadata: Metadata = serde_json::from_reader(state).map_err(|_| invalid())?;
+            // SQLite selects the committed version if a crash interrupted a refresh.
+            let metadata = match metadata {
+                Metadata::Switching { old, new } => {
+                    Metadata::Resumable(if new.source == source { *new } else { *old })
+                }
+                other => other,
+            };
+            match metadata {
+                Metadata::Pending {
+                    pending_source,
+                    inode,
+                } if pending_source == source && inode == meta.ino() => None,
+                Metadata::Resumable(saved)
+                    if saved.source == source
+                        && saved.inode == meta.ino()
+                        && strong(&saved.etag)
+                        && !saved.size.is_some_and(|n| meta.len() > n) =>
+                {
+                    Some(saved)
+                }
+                _ => return Err(invalid()),
             }
-            Some(saved)
         } else {
-            if sidecar.try_exists()? {
-                fs::remove_file(&path)?;
-                return Err(io::Error::other(
-                    "resume metadata already exists without a partial file",
-                ));
+            let marker = Metadata::Pending {
+                pending_source: source.clone(),
+                inode: meta.ino(),
+            };
+            let mut state = match File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&sidecar)
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    fs::remove_file(&path)?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = state
+                .write_all(&serde_json::to_vec(&marker)?)
+                .and_then(|_| state.sync_all())
+            {
+                let _ = fs::remove_file(&sidecar);
+                let _ = fs::remove_file(&path);
+                return Err(error);
             }
             None
         };
@@ -126,32 +187,25 @@ impl Partial {
         tag: Option<&str>,
         size: Option<u64>,
     ) -> io::Result<()> {
+        if self.saved.as_ref().is_some_and(|state| state.refreshed) {
+            return Err(io::Error::other(
+                "replacement changed or ignored the range. Saved data kept",
+            ));
+        }
         // Invalidate the previous bytes before installing a different validator.
         self.file.set_len(0)?;
         self.file.sync_data()?;
-        if self.saved.is_some() {
-            fs::remove_file(&self.sidecar)?;
-            self.saved = None;
-        }
-        if let Some(tag) = tag.filter(|tag| strong(tag)) {
-            let saved = Saved {
-                source: self.source.clone(),
-                target: fingerprint(target),
-                etag: tag.to_owned(),
-                size,
-                inode: self.file.metadata()?.ino(),
-                segments: Vec::new(),
-            };
-            let mut state = File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&self.sidecar)?;
-            self.saved = Some(saved);
-            state.write_all(&serde_json::to_vec(&self.saved)?)?;
-            state.sync_all()?;
-        }
-        Ok(())
+        let inode = self.file.metadata()?.ino();
+        self.saved = tag.filter(|tag| strong(tag)).map(|tag| Saved {
+            source: self.source.clone(),
+            target: fingerprint(target),
+            etag: tag.to_owned(),
+            size,
+            inode,
+            segments: Vec::new(),
+            refreshed: false,
+        });
+        self.save_metadata()
     }
 
     pub fn segmented(&self) -> bool {
@@ -167,6 +221,50 @@ impl Partial {
             .as_mut()
             .ok_or_else(|| io::Error::other("missing validator"))?;
         saved.segments = segments;
+        self.save_metadata()
+    }
+
+    // Write both identities atomically before the SQLite commit. This file
+    // remains readable with the database URL on either side of a crash.
+    pub fn stage_refresh(
+        &mut self,
+        url: &Url,
+        target: &Url,
+        etag: String,
+        size: u64,
+    ) -> io::Result<()> {
+        let old = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing resume metadata"))?;
+        let new = Saved {
+            source: fingerprint(url),
+            target: fingerprint(target),
+            etag,
+            size: Some(size),
+            refreshed: true,
+            ..old.clone()
+        };
+        self.write_metadata(&serde_json::to_vec(&Metadata::Switching {
+            old: Box::new(old.clone()),
+            new: Box::new(new.clone()),
+        })?)?;
+        self.saved = Some(new);
+        Ok(())
+    }
+
+    pub fn save_metadata(&self) -> io::Result<()> {
+        let data = match &self.saved {
+            Some(saved) => serde_json::to_vec(saved)?,
+            None => serde_json::to_vec(&Metadata::Pending {
+                pending_source: self.source.clone(),
+                inode: self.file.metadata()?.ino(),
+            })?,
+        };
+        self.write_metadata(&data)
+    }
+
+    fn write_metadata(&self, data: &[u8]) -> io::Result<()> {
         let tmp = self
             .sidecar
             .with_extension(format!("json.{}.tmp", std::process::id()));
@@ -176,7 +274,7 @@ impl Partial {
             .mode(0o600)
             .open(&tmp)?;
         let result = (|| {
-            state.write_all(&serde_json::to_vec(saved)?)?;
+            state.write_all(data)?;
             state.sync_all()?;
             fs::rename(&tmp, &self.sidecar)
         })();
@@ -200,10 +298,8 @@ impl Partial {
         if let Err(e) = fs::remove_file(&self.path) {
             eprintln!("Could not remove {:?}: {e}", self.path);
         }
-        if self.saved.is_some() {
-            if let Err(e) = fs::remove_file(&self.sidecar) {
-                eprintln!("Could not remove {:?}: {e}", self.sidecar);
-            }
+        if let Err(e) = fs::remove_file(&self.sidecar) {
+            eprintln!("Could not remove {:?}: {e}", self.sidecar);
         }
     }
 }
