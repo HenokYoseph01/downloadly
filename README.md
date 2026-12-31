@@ -20,9 +20,93 @@ characters. Use a destination directory you control on a filesystem that
 supports hard links. URLs provided on the command line may appear in shell
 history and process listings.
 
-## Manage downloads
+## Download in the background
 
-The original URL command starts immediately and records its result in history.
+From `engine/`, check the queue first. **Starting the daemon starts any
+already queued jobs.** Paused and failed jobs wait for an explicit resume.
+
+```sh
+cargo run -- queue
+cargo run -- start --jobs 2
+cargo run -- status
+cargo run -- add 'https://example.org/' background.html
+cargo run -- watch
+```
+
+The daemon stays active when the terminal closes and picks up new work as
+slots become available. `watch` refreshes every half second and estimates
+speed and ETA from bytes received since you began watching. Ctrl+C exits the
+viewer and leaves the daemon running.
+
+Use the ID from `list` in place of 1. Wait for the status to reach
+`Paused` before resuming.
+
+```sh
+cargo run -- pause 1
+cargo run -- list
+cargo run -- resume 1
+cargo run -- stop
+```
+
+With the daemon running, `add` and `resume` return after queuing the job.
+Relative outputs use the directory where you ran `add`. The daemon honors
+priority and runs up to `--jobs` files at once (default 2, range 1–16).
+`stop` waits for active jobs to pause and leaves waiting jobs queued.
+Resuming a paused job after restarting requires `resume ID`. Files without a
+strong validator may need to restart from zero. Direct URL downloads and
+`refresh` still run in the calling terminal outside the daemon's job limit.
+
+Use `cargo run -- daemon` to keep the service attached for diagnostics.
+Only one CLI queue runner (`run` or `daemon`) can own a state directory.
+SIGINT and SIGTERM both trigger graceful shutdown. After a crash, the next
+startup recovers the stale socket and marks abandoned jobs paused.
+
+### Optional startup at login
+
+To let systemd manage LinuxIDM, first stop any manually started daemon.
+From the repository root, build and install the user service with these
+commands. Enabling the service starts queued downloads immediately.
+
+```sh
+cargo build --release --locked --manifest-path engine/Cargo.toml
+install -Dm755 engine/target/release/linuxidm ~/.local/bin/linuxidm
+install -Dm644 packaging/systemd/linuxidm.service ~/.config/systemd/user/linuxidm.service
+systemctl --user daemon-reload
+systemctl --user enable --now linuxidm.service
+```
+
+Use `systemctl --user status linuxidm.service` to inspect the service,
+`journalctl --user -u linuxidm.service` for logs and
+`systemctl --user disable --now linuxidm.service` to stop it and disable
+automatic startup. The service and CLI must use the same state directory.
+
+### Local control API
+
+The CLI connects to `control.sock` in the LinuxIDM state directory. The
+directory must be owned by the current user and private (mode 700). The
+socket has mode 600. Both ends check the peer's user ID. No TCP port is
+opened for control.
+
+Send one newline-terminated JSON object per Unix stream connection
+(up to 64 KiB). Read one newline-terminated JSON reply. For example,
+`{"cmd":"status"}` returns a reply like
+`{"result":"status","pid":1234,"jobs":2}`, where `jobs` is the concurrency
+limit. Use `{"cmd":"list"}` for job snapshots. Other commands include
+`stop`, `errors`, `pause`, `resume`, `cancel` and `add`. Job controls and
+`errors` take an integer `id`. An add request looks like this.
+
+```json
+{"cmd":"add","url":"https://example.org/","output":"/home/me/page.html","connections":1,"priority":0}
+```
+
+Use an absolute output path. Linux filenames that cannot be represented as
+UTF-8 use a JSON array of bytes. Errors return `{"result":"error","message":"…"}`.
+The CLI falls back to the local manager when the daemon is absent. If a
+connection fails after sending a request, check `list` before retrying.
+
+## Manage downloads in the foreground
+
+With the daemon stopped, the original URL command starts immediately and records its result in history.
 Use `add` to queue work without starting it. These commands run from `engine/`.
 
 ```sh
@@ -97,7 +181,7 @@ parameters or fragments. Use a private state directory.
 
 `engine/src/lib.rs` exports `DownloadManager`, `Job`, `Status` and the underlying
 `download` function. Library users choose the state directory by passing it
-to `DownloadManager::open`. The CLI installs the Ctrl+C handler separately.
+to `DownloadManager::open`. The CLI installs SIGINT and SIGTERM handlers separately.
 
 ## Parallel downloads
 
@@ -189,6 +273,8 @@ cargo test --offline
 
 The CLI HTTP tests use a temporary server on 127.0.0.1. They exercise error
 responses, truncated bodies, binary and chunked downloads and retrying a
-dropped connection. In an environment that blocks local sockets, run
+dropped connection. The daemon tests use isolated temporary state directories
+and exercise detached startup, socket recovery, live progress, independent
+clients, scheduling and shutdown. In an environment that blocks local sockets, run
 `cargo test --offline --lib` for in-memory HTTP tests, including
 resume after reopening, a simulated connection reset and SIGINT handling.

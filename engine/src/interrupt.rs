@@ -17,13 +17,14 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 }
 
 pub fn install() -> io::Result<()> {
+    handle(libc::SIGINT)?;
+    handle(libc::SIGTERM)
+}
+
+fn handle(signal: libc::c_int) -> io::Result<()> {
     // SAFETY: this process-lifetime C handler only sets a lock-free atomic flag.
-    if unsafe {
-        libc::signal(
-            libc::SIGINT,
-            on_interrupt as *const () as libc::sighandler_t,
-        )
-    } == libc::SIG_ERR
+    if unsafe { libc::signal(signal, on_interrupt as *const () as libc::sighandler_t) }
+        == libc::SIG_ERR
     {
         return Err(io::Error::last_os_error());
     }

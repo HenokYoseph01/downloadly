@@ -35,6 +35,10 @@ impl DownloadManager {
         self.store.add(url, output, connections, priority, false)
     }
 
+    /// Resume through the scheduler, observing the existing priority and job limit.
+    pub fn requeue(&self, id: i64) -> Result<()> {
+        self.store.requeue(id)
+    }
     pub fn jobs(&self) -> Result<Vec<Job>> {
         self.store.list()
     }
@@ -91,7 +95,7 @@ impl DownloadManager {
                 eprintln!("Could not compact refresh metadata: {error}");
             }
         }
-        self.execute(claim, progress).await
+        self.execute(claim, progress, &Cell::new(false)).await
     }
 
     pub async fn resume(
@@ -103,13 +107,14 @@ impl DownloadManager {
             .store
             .claim(Some(id))?
             .ok_or_else(|| ManagerError::Invalid("unknown job".into()))?;
-        self.execute(claim, progress).await
+        self.execute(claim, progress, &Cell::new(false)).await
     }
 
     async fn execute(
         &self,
         claim: Claim,
         mut progress: impl FnMut(u64, Option<u64>, u64, bool),
+        shutdown: &Cell<bool>,
     ) -> Result<u64> {
         let id = claim.id;
         let snapshot = Cell::new((claim.bytes, claim.size));
@@ -142,8 +147,8 @@ impl DownloadManager {
                                 Ok(stop)
                             });
                             match check {
-                                Ok(false) => continue,
-                                Ok(true) => (),
+                                Ok(false) if !shutdown.get() => continue,
+                                Ok(_) => (),
                                 Err(e) => db_error = Some(e),
                             }
                             // Allow the engine to flush buffered data before stopping.
@@ -174,23 +179,64 @@ impl DownloadManager {
     /// Drain queued jobs, highest priority first. A failed transfer leaves
     /// other active transfers running and frees its slot for the next job.
     pub async fn run_queue(&self, limit: usize) -> Result<QueueReport> {
+        self.drive_queue(limit, false, std::future::pending()).await
+    }
+
+    /// Keep filling free slots until the control loop ends. Always let active
+    /// workers flush partial files and commit their final states before returning.
+    pub async fn run_until(
+        &self,
+        limit: usize,
+        shutdown: impl Future<Output = Result<()>>,
+    ) -> Result<QueueReport> {
+        self.drive_queue(limit, true, shutdown).await
+    }
+
+    async fn drive_queue(
+        &self,
+        limit: usize,
+        persistent: bool,
+        shutdown: impl Future<Output = Result<()>>,
+    ) -> Result<QueueReport> {
         if !(1..=16).contains(&limit) {
             return Err(ManagerError::Invalid(
                 "job limit must be between 1 and 16".into(),
             ));
         }
+        tokio::pin!(shutdown);
+        let stopping = Cell::new(false);
         let mut tasks = FuturesUnordered::new();
         let mut report = QueueReport::default();
         let mut error = None;
         loop {
-            while tasks.len() < limit && interrupt::check().is_ok() && error.is_none() {
+            if interrupt::check().is_err() || error.is_some() {
+                stopping.set(true);
+            }
+            while tasks.len() < limit && !stopping.get() {
                 match self.store.claim(None) {
-                    Ok(Some(job)) => tasks.push(self.execute(job, |_, _, _, _| {})),
+                    Ok(Some(job)) => tasks.push(self.execute(job, |_, _, _, _| {}, &stopping)),
                     Ok(None) => break,
-                    Err(e) => error = Some(e),
+                    Err(e) => {
+                        stopping.set(true);
+                        error = Some(e);
+                    }
                 }
             }
-            match tasks.next().await {
+            if tasks.is_empty() && (!persistent || stopping.get()) {
+                break;
+            }
+            let next = tokio::select! {
+                result = &mut shutdown, if !stopping.get() => {
+                    error = result.err();
+                    stopping.set(true);
+                    continue;
+                }
+                // Also notice jobs inserted directly by other library users.
+                _ = tokio::time::sleep(Duration::from_millis(350)),
+                    if persistent && !stopping.get() && tasks.len() < limit => continue,
+                result = tasks.next(), if !tasks.is_empty() => result,
+            };
+            match next {
                 None => break,
                 Some(Ok(_)) => report.completed += 1,
                 Some(Err(ManagerError::Io(e))) if e.kind() == io::ErrorKind::Interrupted => {
@@ -200,7 +246,9 @@ impl DownloadManager {
                 Some(Err(e)) => error = Some(e),
             }
         }
-        interrupt::check()?;
+        if !persistent {
+            interrupt::check()?;
+        }
         if let Some(e) = error {
             return Err(e);
         }

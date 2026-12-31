@@ -41,7 +41,7 @@ impl Drop for Progress {
     }
 }
 
-fn line(bytes: u64, size: Option<u64>, offset: u64, elapsed: Duration) -> String {
+pub fn line(bytes: u64, size: Option<u64>, offset: u64, elapsed: Duration) -> String {
     let rate = (bytes - offset) as f64 / elapsed.as_secs_f64().max(0.001);
     let speed = rate / 1_048_576.0;
     let Some(total) = size.filter(|&n| n > 0) else {

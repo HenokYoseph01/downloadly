@@ -1,6 +1,9 @@
+mod daemon;
 mod progress;
 
+use daemon::{Reply, Request};
 use std::env;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,7 +12,8 @@ use linuxidm::{DownloadManager, MAX_CONNECTIONS, ManagerError, Result, Status};
 const HELP: &str = "Usage:
   linuxidm URL [OUTPUT] [--connections 1-16]
   linuxidm add URL [OUTPUT] [--connections 1-16] [--priority NUMBER]
-  linuxidm run [--jobs 1-16]
+  linuxidm start | daemon | run [--jobs 1-16]
+  linuxidm status | stop | watch
   linuxidm list | queue | history
   linuxidm refresh ID NEW_URL
   linuxidm pause ID | resume ID | cancel ID | errors ID";
@@ -78,45 +82,54 @@ async fn run() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    let dir = state_dir()?;
+    if command == "watch" {
+        if args.len() != 1 {
+            return Err(usage());
+        }
+        return watch(&dir).await;
+    }
     linuxidm::install_interrupt_handler()?;
-    let manager = DownloadManager::open(&state_dir()?)?;
     match command.as_str() {
+        "start" | "daemon" | "run" => {
+            let limit: usize = match &args[..] {
+                [_] => 2,
+                [_, flag, n] if flag == "--jobs" => n
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or_else(usage)?,
+                _ => return Err(usage()),
+            };
+            return match command.as_str() {
+                "start" => daemon::start(&dir, limit).await,
+                "daemon" => daemon::run(&dir, limit).await,
+                _ => run_queue(&dir, limit).await,
+            };
+        }
+        "stop" | "status" => {
+            if args.len() != 1 {
+                return Err(usage());
+            }
+            let request = if command == "status" {
+                Request::Status
+            } else {
+                Request::Stop
+            };
+            match daemon::call(&dir, &request).await? {
+                Some(Reply::Status { pid, jobs }) => {
+                    println!("Daemon running (PID {pid}, up to {jobs} active jobs)")
+                }
+                Some(Reply::Ok) => println!("Daemon stopped"),
+                None => println!("Daemon not running"),
+                _ => return Err(unexpected()),
+            }
+        }
         "list" | "queue" | "history" => {
             if args.len() != 1 {
                 return Err(usage());
             }
-            println!("ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              OUTPUT");
-            for job in manager.jobs()? {
-                if command == "history" && !job.status.is_terminal() {
-                    continue;
-                }
-                if command == "queue" && job.status != Status::Queued {
-                    continue;
-                }
-                let status = format!("{:?}", job.status);
-                let size = job
-                    .size
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "?".into());
-                let percentage = match job.size {
-                    Some(total) if total > 0 => {
-                        format!("{:.1}%", 100.0 * job.bytes as f64 / total as f64)
-                    }
-                    _ if job.status == Status::Completed => "100.0%".into(),
-                    _ => "-".into(),
-                };
-                let err = job.error.map(|s| format!(" ({s})")).unwrap_or_default();
-                println!(
-                    "{:<4} {:<12} {:<10} {:<10} {:<26} {}{}",
-                    job.id,
-                    status,
-                    job.priority,
-                    percentage,
-                    format!("{} / {size}", job.bytes),
-                    job.output.display(),
-                    err
-                );
-            }
+            print_jobs(&command, list(&dir).await?);
         }
         "refresh" => {
             let [_, raw_id, new_url] = &args[..] else {
@@ -129,7 +142,7 @@ async fn run() -> Result<()> {
             let url = new_url.to_str().ok_or_else(usage)?;
             let mut verification = Some(progress::Progress::new());
             let mut progress = progress::Progress::new();
-            let bytes = manager
+            let bytes = DownloadManager::open(&dir)?
                 .refresh(
                     id,
                     url,
@@ -158,52 +171,23 @@ async fn run() -> Result<()> {
                 .to_str()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(usage)?;
-            match command.as_str() {
-                "errors" => {
-                    for (time, message) in manager.errors(id)? {
+            let request = match command.as_str() {
+                "errors" => Request::Errors { id },
+                "pause" => Request::Pause { id },
+                "cancel" => Request::Cancel { id },
+                _ => Request::Resume { id },
+            };
+            match dispatch(&dir, request).await? {
+                Reply::Errors { errors } => {
+                    for (time, message) in errors {
                         println!("{time} {message}");
                     }
                 }
-                "pause" => {
-                    manager.pause(id)?;
-                    println!("Pause requested for job {id}");
-                }
-                "cancel" => {
-                    manager.cancel(id)?;
-                    println!("Cancellation requested for job {id}");
-                }
-                _ => {
-                    let mut progress = progress::Progress::new();
-                    let bytes = manager
-                        .resume(id, |b, s, o, f| progress.update(b, s, o, f))
-                        .await?;
-                    drop(progress);
-                    println!("Job {id} saved {bytes} bytes");
-                }
-            }
-        }
-        "run" => {
-            let limit = match &args[..] {
-                [_] => 2,
-                [_, flag, n] if flag == "--jobs" => {
-                    n.to_str().and_then(|s| s.parse().ok()).ok_or_else(usage)?
-                }
-                _ => return Err(usage()),
-            };
-            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                eprintln!(
-                    "Running the queue. Use linuxidm list in another terminal to view progress."
-                );
-            }
-            let report = manager.run_queue(limit).await?;
-            println!(
-                "{} completed, {} stopped, {} failed",
-                report.completed, report.stopped, report.failed
-            );
-            if report.failed > 0 {
-                return Err(
-                    std::io::Error::other("See linuxidm history for failed transfers").into(),
-                );
+                Reply::Saved { id, bytes } => println!("Job {id} saved {bytes} bytes"),
+                Reply::Ok if command == "pause" => println!("Pause requested for job {id}"),
+                Reply::Ok if command == "cancel" => println!("Cancellation requested for job {id}"),
+                Reply::Ok => println!("Queued job {id} for resume"),
+                _ => return Err(unexpected()),
             }
         }
         _ => {
@@ -230,11 +214,19 @@ async fn run() -> Result<()> {
                 .map(Path::new)
                 .unwrap_or_else(|| Path::new(default_name(url)));
             if command == "add" {
-                let id = manager.enqueue(url, output, connections, priority)?;
+                let request = Request::Add {
+                    url: url.to_owned(),
+                    output: env::current_dir()?.join(output),
+                    connections,
+                    priority,
+                };
+                let Reply::Added { id } = dispatch(&dir, request).await? else {
+                    return Err(unexpected());
+                };
                 println!("Queued job {id} for {}", output.display());
             } else {
                 let mut progress = progress::Progress::new();
-                let result = manager
+                let result = DownloadManager::open(&dir)?
                     .start(url, output, connections, |b, s, o, f| {
                         progress.update(b, s, o, f)
                     })
@@ -255,6 +247,117 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unexpected() -> ManagerError {
+    std::io::Error::other("unexpected daemon reply").into()
+}
+
+async fn dispatch(dir: &Path, request: Request) -> Result<Reply> {
+    if let Some(reply) = daemon::call(dir, &request).await? {
+        return Ok(reply);
+    }
+    let manager = DownloadManager::open(dir)?;
+    if let Request::Resume { id } = request {
+        let mut progress = progress::Progress::new();
+        let bytes = manager
+            .resume(id, |b, s, o, f| progress.update(b, s, o, f))
+            .await?;
+        drop(progress);
+        return Ok(Reply::Saved { id, bytes });
+    }
+    request.execute(&manager)
+}
+
+async fn run_queue(dir: &Path, limit: usize) -> Result<()> {
+    let manager = DownloadManager::open(dir)?;
+    let _lock = daemon::queue_lock(dir)?;
+    if std::io::stderr().is_terminal() {
+        eprintln!("Running the queue. Use linuxidm watch in another terminal to view progress.");
+    }
+    let report = manager.run_queue(limit).await?;
+    println!(
+        "{} completed, {} stopped, {} failed",
+        report.completed, report.stopped, report.failed
+    );
+    if report.failed > 0 {
+        return Err(std::io::Error::other("See linuxidm history for failed transfers").into());
+    }
+
+    Ok(())
+}
+
+async fn list(dir: &Path) -> Result<Vec<linuxidm::Job>> {
+    match dispatch(dir, Request::List).await? {
+        Reply::Jobs { jobs } => Ok(jobs),
+        _ => Err(unexpected()),
+    }
+}
+
+async fn watch(dir: &Path) -> Result<()> {
+    let terminal = std::io::stdout().is_terminal();
+    let mut previous = std::collections::HashMap::new();
+    loop {
+        let jobs = list(dir).await?;
+        if terminal {
+            print!("\x1b[2J\x1b[H");
+        }
+        let now = std::time::Instant::now();
+        let mut active = std::collections::HashMap::new();
+        for job in &jobs {
+            if job.status == Status::Running {
+                let (start, offset) = previous
+                    .remove(&job.id)
+                    .filter(|(_, bytes)| *bytes <= job.bytes)
+                    .unwrap_or((now, job.bytes));
+                active.insert(job.id, (start, offset));
+                println!(
+                    "Job {}   {}",
+                    job.id,
+                    progress::line(job.bytes, job.size, offset, now - start)
+                );
+            }
+        }
+        previous = active;
+        print_jobs("list", jobs);
+        std::io::stdout().flush()?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
+    println!("ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              OUTPUT");
+    for job in jobs {
+        if command == "history" && !job.status.is_terminal() {
+            continue;
+        }
+        if command == "queue" && job.status != Status::Queued {
+            continue;
+        }
+        let status = format!("{:?}", job.status);
+        let size = job
+            .size
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "?".into());
+        let percentage = match job.size {
+            Some(total) if total > 0 => {
+                format!("{:.1}%", 100.0 * job.bytes as f64 / total as f64)
+            }
+            _ if job.status == Status::Completed => "100.0%".into(),
+            _ => "-".into(),
+        };
+        let err = job.error.map(|s| format!(" ({s})")).unwrap_or_default();
+        println!(
+            "{:<4} {:<12} {:<10} {:<10} {:<26} {}{}",
+            job.id,
+            status,
+            job.priority,
+            percentage,
+            format!("{} / {size}", job.bytes),
+            job.output.display(),
+            err
+        );
+    }
 }
 
 fn default_name(url: &str) -> &str {

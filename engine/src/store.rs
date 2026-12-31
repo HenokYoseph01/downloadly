@@ -1,5 +1,6 @@
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -20,7 +21,7 @@ pub enum ManagerError {
 }
 pub type Result<T> = std::result::Result<T, ManagerError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Queued,
     Running,
@@ -38,9 +39,10 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: i64,
+    #[serde(with = "wire_path")]
     pub output: PathBuf,
     pub source: String,
     pub status: Status,
@@ -259,6 +261,18 @@ impl Store {
         Ok(id)
     }
 
+    pub fn requeue(&self, id: i64) -> Result<()> {
+        let tx = self.transaction()?;
+        // A foreground refresh holds this lock while verifying a replacement.
+        let _claim = self.lock_job(id, true)?;
+        tx.execute(
+            "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL WHERE id=?1",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn claim(&self, selected: Option<i64>) -> Result<Option<Claim>> {
         let tx = self.transaction()?;
         let id = if let Some(id) = selected {
@@ -464,5 +478,34 @@ impl Store {
             .prepare("SELECT occurred_at,message FROM errors WHERE job_id=?1 ORDER BY rowid")?;
         Ok(q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+// JSON paths are normally strings. Preserve non-UTF-8 Linux filenames as bytes.
+pub mod wire_path {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        path: &Path,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(s) => serializer.serialize_str(s),
+            None => serializer.serialize_bytes(path.as_os_str().as_bytes()),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Name {
+            Text(String),
+            Bytes(Vec<u8>),
+        }
+        Ok(match Name::deserialize(d)? {
+            Name::Text(s) => s.into(),
+            Name::Bytes(b) => OsString::from_vec(b).into(),
+        })
     }
 }

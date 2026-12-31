@@ -364,3 +364,6 @@ fn full_response_after_verification_cannot_truncate_saved_data() {
     assert_eq!(fs::read(f.0.join("file.part")).unwrap(), b"ab");
     assert_eq!(f.manager().jobs().unwrap()[0].status, Status::Failed);
 }
+
+#[path = "manager/daemon.rs"]
+mod daemon;
