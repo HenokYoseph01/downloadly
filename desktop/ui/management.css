@@ -151,3 +151,11 @@
     left: 12px;
   }
 }
+#stream-note {
+  background: var(--tint);
+  color: var(--bright);
+  line-height: 1.5;
+  padding: 10px 12px;
+  font-size: 12px;
+  border-radius: 8px;
+}

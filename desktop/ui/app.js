@@ -372,7 +372,7 @@ async function mutate(request, command = 'control') {
   try {
     const message = await invoke(command, { request })
     for (const modal of [add, info]) if (modal.open) modal.close()
-    if (request.cmd === 'import') choose(library[0])
+    if (['import', 'video'].includes(request.cmd)) choose(library[0])
     if (request.cmd === 'bulk') selection.clear()
     if (message) notify(message)
   } catch (e) {
@@ -435,7 +435,9 @@ function details(id) {
   describe('Active time', elapsed(job.elapsed_ms))
   if (job.status === 'Completed' && job.finished_at)
     describe('Finished', new Date(job.finished_at * 1000).toLocaleString())
-  describe('Connections', job.connections)
+  if (job.video_height)
+    describe('Video', job.video_height + 'p · MKV' + (cancellable(job) ? ' · Resuming starts over' : ''))
+  else describe('Connections', job.connections)
   describe('Priority', job.priority)
   describe('Added', new Date(job.created_at * 1000).toLocaleString())
   if (job.error) describe('Error', job.error)
@@ -458,10 +460,12 @@ function newDownload() {
 }
 let suggested = ''
 $('#url').oninput = () => {
+  updateStream()
   const file = $('#filename')
   if (file.value && file.value !== suggested) return
   try {
     suggested = linkName($('#url').value)
+    if (!$('#stream-note').hidden) suggested = suggested.replace(/\.(m3u8|mpd)$/i, '.mkv')
     file.value = suggested
   } catch {
     file.value = ''

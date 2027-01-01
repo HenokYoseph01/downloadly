@@ -19,6 +19,13 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
 enum Message {
     Status {},
+    Probe {
+        url: String,
+    },
+    Video {
+        url: String,
+        height: u32,
+    },
     Add {
         url: String,
         #[serde(default)]
@@ -97,16 +104,34 @@ fn downloads() -> Option<PathBuf> {
 
 async fn handle(dir: &Path, message: Message) -> Result<Value> {
     let unavailable = "Could not reach LinuxIDM. Check the desktop queue.";
-    let Message::Add { url, automatic } = message else {
-        let online = matches!(
-            daemon::call(dir, &Request::Status)
-                .await
-                .map_err(|_| unavailable)?,
-            Some(Reply::Status { .. })
-        );
-        return Ok(json!({"ok": true, "online": online}));
+    let (url, automatic, height) = match message {
+        Message::Status {} => {
+            let online = matches!(
+                daemon::call(dir, &Request::Status)
+                    .await
+                    .map_err(|_| unavailable)?,
+                Some(Reply::Status { .. })
+            );
+            return Ok(json!({"ok": true, "online": online}));
+        }
+        Message::Add { url, automatic } => (url, automatic, None),
+        Message::Probe { url } => {
+            let (url, _) = link(&url)?;
+            return Ok(match linuxidm::video::qualities(url.as_str()).await {
+                Ok(heights) => json!({"ok":true,"heights":heights}),
+                Err(error) => json!({"ok":false,"error":error.to_string()}),
+            });
+        }
+        Message::Video { url, height } => (url, false, Some(height)),
     };
-    let (url, name) = link(&url)?;
+    let (url, mut name) = link(&url)?;
+    if let Some(height) = height {
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        name = format!("{stem}-{height}p.mkv");
+    }
     let manager = DownloadManager::open(dir).map_err(|_| "Cannot open the LinuxIDM queue.")?;
     let prefs = manager
         .preferences()
@@ -125,6 +150,17 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
         {
             return Err("File already exists. Choose another name in LinuxIDM.");
         }
+    }
+    if let Some(height) = height {
+        let online = daemon::video_ready(dir)
+            .await
+            .map_err(|_| "Open the updated desktop app and wait for the service upgrade.")?;
+        let id = manager
+            .enqueue_video(&folder, url.as_str(), &name, height, 0, false)
+            .map_err(
+                |_| "Cannot queue video. Check the link, resolution and file name in LinuxIDM.",
+            )?;
+        return Ok(json!({"ok":true,"id":id,"online":online}));
     }
     let request = Request::Add {
         url: url.into(),

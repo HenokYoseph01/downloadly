@@ -106,7 +106,7 @@ per file, two simultaneous downloads and unlimited speed.
 - **Simultaneous downloads** changes the service's job limit live. Lowering
   it allows current transfers to finish before more jobs start.
 - **Speed limit** is in decimal KB/s (1,000 bytes per second). Enter 0 for
-  unlimited. The daemon shares the cap across its jobs and their segments.
+  unlimited. The daemon shares the cap across direct downloads and their segments.
   Each independent foreground CLI process has its own budget.
 - **Download notifications** uses `notify-send` on completion or failure.
   **Close to system tray** hides the window and provides a menu for showing
@@ -115,6 +115,46 @@ per file, two simultaneous downloads and unlimited speed.
   autostart folder. It opens the window without starting queued transfers.
   Use the [systemd user service](#optional-startup-at-login) to run downloads
   automatically. Login startup, notifications and tray mode are opt-in.
+
+## Videos
+
+Direct MP4, WebM and other video files use the regular downloader. For
+on-demand HLS (`.m3u8`) and DASH (`.mpd`) links, install FFmpeg and ffprobe
+on the machine running LinuxIDM. On Ubuntu both are in the same package.
+
+```sh
+sudo apt install ffmpeg
+```
+
+- **Desktop** — Paste a stream link into **New download → Single link**.
+  Click **Check quality**, select a resolution and confirm the MKV file name.
+  Add one stream at a time. Start the service if it is stopped.
+- **Browser** — After [installing the host](#install-for-your-user), open
+  the LinuxIDM toolbar popup on a video page and click **Find videos**.
+  Try starting playback first. Choose **Download** for a direct file or
+  **Check quality** for a stream. Pick the resolution and click **Download**.
+  If the button says **Add to queue**, click it, then open the desktop app
+  and choose **Start service** to run the waiting downloads.
+  After updating the host, reload the unpacked extension and reopen LinuxIDM.
+- **Try it locally** — From the repository root run
+  `python3 browser/video_demo.py`. Open the printed address in Chrome or
+  paste the printed HLS link into LinuxIDM. The sample contains a four-second
+  test pattern and silent audio. You should see 360p and 180p. Leave the
+  terminal open until the download finishes, then press Ctrl+C.
+
+The scan checks the current page's video elements, direct links and visible
+stream resource URLs. It can miss embedded players, opaque blob URLs and
+sites with custom playback systems. Use links you have permission to download.
+Live, encrypted, DRM-protected and login-dependent streams are unsupported.
+Pasting a watch page URL does not extract its videos.
+
+LinuxIDM checks the stream again when the queue starts it. It uses
+[FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Stream-selection)
+to copy the chosen video and a matching audio track when available into a
+single MKV file. The service tracks bytes and active time. FFmpeg manages
+its own connections outside the direct download speed cap. Pausing discards
+the temporary stream file and resuming starts at the beginning. A changed
+or expired manifest may require adding a fresh link.
 
 ## Browser integration
 
@@ -175,11 +215,15 @@ not guarantee the server will accept the new request.
 headers or form data. Exclude sites that require sign-in. A signed URL can
 itself grant access and is kept in the [local queue](#storage-and-library)
 until completion or cancellation. The extension stores only capture settings
-and a result message. It has no page scripts or browsing-history permission.
+and a result message. **Find videos** uses `activeTab` and `scripting` to
+scan the active page on request. The scan results stay in the popup until
+it closes. Checking quality sends the chosen link to the native host.
+Stream URLs are passed as arguments to ffprobe and FFmpeg and may be visible
+to local users who can read process arguments.
 
 The host uses [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 and [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging).
-It accepts only status and add requests from the registered extension IDs.
+It accepts status, add, quality check and video requests from the registered extension IDs.
 It has no network listener. To remove it, remove the extension in the
 browser and run `python3 browser/install.py --uninstall --browser chrome`
 with the same browser selection you used for installation.

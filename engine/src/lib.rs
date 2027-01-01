@@ -7,6 +7,7 @@ mod manager;
 mod partial;
 mod preferences;
 mod store;
+pub mod video;
 
 pub use downloader::download;
 pub use interrupt::install as install_interrupt_handler;

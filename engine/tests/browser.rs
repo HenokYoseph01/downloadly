@@ -120,3 +120,36 @@ fn invalid_frames_origins_and_unsafe_links_cannot_enqueue_or_control_jobs() {
         "unchanged"
     );
 }
+
+#[test]
+fn video_jobs_keep_the_resolution_and_scrub_manifest_links() {
+    let profile = Profile::new("video");
+    let url = "https://example.org/sample.m3u8?private=123";
+    let message = json!({"cmd":"video","url":url,"height":720});
+    let result = profile.send(&[CHROME], message.clone());
+    assert_eq!(result, json!({"ok":true,"online":false,"id":1}));
+    assert_eq!(profile.send(&[CHROME], message)["ok"], false);
+    let db = profile.db();
+    let job = &db.jobs().unwrap()[0];
+    assert_eq!(job.video_height, Some(720));
+    assert_eq!(job.output, profile.0.join("sample-720p.mkv"));
+    assert!(!serde_json::to_string(job).unwrap().contains("private"));
+    assert_eq!(db.link(1).unwrap(), url);
+    db.pause(1).unwrap();
+    assert!(db.edit(1, 5, 0).is_err());
+    db.edit(1, 1, 5).unwrap();
+    db.requeue(1).unwrap();
+    assert_eq!(db.jobs().unwrap()[0].video_height, Some(720));
+    db.cancel(1).unwrap();
+    assert_eq!(db.link(1).unwrap(), "https://example.org/sample.m3u8");
+    db.manage(&[1], linuxidm::BulkAction::Remove).unwrap();
+    assert!(db.jobs().unwrap().is_empty());
+    for msg in [
+        json!({"cmd":"video","url":url,"height":0}),
+        json!({"cmd":"video","url":"https://example.org/watch","height":360}),
+        json!({"cmd":"video","url":url,"height":720,"output":"a.mkv"}),
+        json!({"cmd":"probe","url":"file:///tmp/file.mpd"}),
+    ] {
+        assert_eq!(profile.send(&[CHROME], msg)["ok"], false);
+    }
+}

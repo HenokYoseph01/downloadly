@@ -33,8 +33,9 @@ async fn read_snapshot(dir: &Path, directory: PathBuf) -> Result<Snapshot> {
         Some(Reply::Status {
             pid,
             jobs,
-            supports_preferences,
-        }) => (Some(jobs), (!supports_preferences).then_some(pid)),
+            supports_video,
+            ..
+        }) => (Some(jobs), (!supports_video).then_some(pid)),
         None => (None, None),
         _ => return Err(ManagerError::Invalid("Unexpected service status".into())),
     };
@@ -241,6 +242,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             control,
             choose_folder,
             management::manage,
+            management::video_qualities,
             management::copy_link,
             management::paste_links,
             preferences::settings,

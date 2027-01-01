@@ -23,6 +23,14 @@ pub enum Management {
         id: i64,
         url: String,
     },
+    Video {
+        folder: PathBuf,
+        url: String,
+        name: String,
+        height: u32,
+        priority: i32,
+        rename: bool,
+    },
     Import {
         folder: PathBuf,
         entries: Vec<(String, String)>,
@@ -131,6 +139,18 @@ fn perform(dir: &Path, request: Management) -> Result<String> {
             tauri::async_runtime::block_on(manager.refresh_queued(id, &url, |_, _| {}))?;
             "Download link updated and queued".into()
         }
+        Management::Video {
+            folder,
+            url,
+            name,
+            height,
+            priority,
+            rename,
+        } => {
+            tauri::async_runtime::block_on(linuxidm::daemon::video_ready(dir))?;
+            let id = manager.enqueue_video(&folder, &url, &name, height, priority, rename)?;
+            format!("Video #{id} added · {height}p")
+        }
         Management::Import {
             folder,
             entries,
@@ -161,6 +181,13 @@ fn perform(dir: &Path, request: Management) -> Result<String> {
             "Moved to Trash".into()
         }
     })
+}
+
+#[tauri::command]
+pub async fn video_qualities(url: String) -> std::result::Result<Vec<u32>, String> {
+    linuxidm::video::qualities(&url)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -214,6 +241,7 @@ mod tests {
             id: 1,
             output: path.clone(),
             source: "https://example.org/".into(),
+            video_height: None,
             status: Status::Paused,
             connections: 1,
             priority: 0,

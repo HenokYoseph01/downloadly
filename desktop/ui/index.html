@@ -154,7 +154,7 @@
           >Download URL<input
             id="url"
             type="url"
-            placeholder="https://example.com/file.zip"
+            placeholder="Direct file, .m3u8 or .mpd link"
             required
             autofocus
         /></label>
@@ -173,6 +173,7 @@
           <label
             >Connections<input id="connections" type="number" required min="1" max="16" value="1"
           /></label>
+          <label hidden>Video quality<select id="quality" disabled></select></label>
           <label
             >Priority<select id="priority">
               <option value="5">High</option>
@@ -184,6 +185,10 @@
         <label class="rename-option"
           ><input type="checkbox" id="rename" />Rename duplicates automatically</label
         >
+        <p id="stream-note" hidden>
+          FFmpeg saves on-demand streams as MKV. Resuming starts over. The speed limit applies only to
+          direct files.
+        </p>
         <p id="notice"></p>
         <footer>
           <button class="close" type="button">Cancel</button

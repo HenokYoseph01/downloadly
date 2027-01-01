@@ -66,6 +66,8 @@ pub enum Reply {
         jobs: usize,
         #[serde(default)]
         supports_preferences: bool,
+        #[serde(default)]
+        supports_video: bool,
     },
     Added {
         id: i64,
@@ -244,6 +246,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             pid: std::process::id(),
             jobs: manager.job_limit(),
             supports_preferences: true,
+            supports_video: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -305,6 +308,20 @@ pub async fn run(dir: &Path, limit: usize) -> Result<()> {
 // Replaying a request after losing its reply could run it twice.
 pub async fn call(dir: &Path, request: &Request) -> Result<Option<Reply>> {
     call_peer(dir, request, None).await
+}
+
+/// A legacy daemon would claim the job before it understands video tracks.
+pub async fn video_ready(dir: &Path) -> Result<bool> {
+    match call(dir, &Request::Status).await? {
+        None => Ok(false),
+        Some(Reply::Status {
+            supports_video: true,
+            ..
+        }) => Ok(true),
+        _ => Err(invalid(
+            "Open the updated desktop app and wait for the service upgrade before adding videos.",
+        )),
+    }
 }
 
 // During handover never send Stop to a different service that won the socket.
@@ -417,7 +434,8 @@ async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
         Some(Reply::Status {
             pid: actual,
             jobs,
-            supports_preferences: false,
+            supports_video: false,
+            ..
         }) if actual == pid => Some(jobs),
         _ => None,
     })

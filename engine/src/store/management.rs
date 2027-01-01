@@ -105,7 +105,7 @@ impl Store {
     pub(crate) fn link(&self, id: i64) -> Result<String> {
         self.db
             .query_row(
-                "SELECT coalesce(url,source) FROM jobs WHERE id=?1",
+                "SELECT coalesce(manifest,url,source) FROM jobs LEFT JOIN videos ON job_id=id WHERE id=?1",
                 [id],
                 |row| row.get(0),
             )
@@ -119,6 +119,9 @@ impl Store {
         }
         let tx = self.transaction()?;
         let claim = self.lock_job(id, true)?;
+        if claim.video_height.is_some() && connections != 1 {
+            return Err(invalid("FFmpeg manages stream connections"));
+        }
         tx.execute(
             "UPDATE jobs SET connections=?1,priority=?2 WHERE id=?3",
             params![connections, priority, id],
@@ -137,7 +140,7 @@ impl Store {
              error=NULL,finished_at=NULL WHERE id=?1",
             [id],
         )?;
-        if !crate::partial::Partial::absent(&claim.output)? {
+        if claim.video_height.is_none() && !crate::partial::Partial::absent(&claim.output)? {
             // Verify ownership and obtain the partial file lock before truncation.
             let mut part = crate::partial::Partial::existing(&url, &claim.output)?;
             part.reset_for_restart(&url)?;
@@ -154,7 +157,8 @@ impl Store {
         connections: usize,
         priority: i32,
         rename: bool,
-    ) -> Result<usize> {
+        video_height: Option<u32>,
+    ) -> Result<(usize, i64)> {
         if entries.is_empty() || entries.len() > 200 {
             return Err(invalid("Enter 1 to 200 links"));
         }
@@ -164,6 +168,7 @@ impl Store {
         let folder = folder.canonicalize()?;
         let tx = self.transaction()?;
         let mut renamed = 0;
+        let mut last_id = 0;
         for (url, name) in entries {
             if name.trim().is_empty()
                 || name.contains('/')
@@ -199,9 +204,17 @@ impl Store {
             if candidate != folder.join(name) {
                 renamed += 1;
             }
-            Self::insert(&tx, url, &candidate, connections, priority, false)?;
+            last_id = Self::insert(&tx, url, &candidate, connections, priority, false)?;
+            if let Some(height) = video_height {
+                // Old workers must never save a playlist as a finished movie.
+                tx.execute(
+                    "INSERT INTO videos(job_id,height,manifest) VALUES(?1,?2,?3)",
+                    params![last_id, height, url],
+                )?;
+                tx.execute("UPDATE jobs SET url='' WHERE id=?1", [last_id])?;
+            }
         }
         tx.commit()?;
-        Ok(renamed)
+        Ok((renamed, last_id))
     }
 }

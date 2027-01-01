@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LinuxIDM",
-  "version": "0.1.0",
-  "description": "Send direct file links to LinuxIDM from the context menu. Optionally capture selected downloads.",
+  "version": "0.2.0",
+  "description": "Find videos on the current tab or send direct links to LinuxIDM. Optionally capture selected downloads.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArG1mYiAdez7xMuZ/fU84+l2n1tjx5iq7QddfIyStV82wMvVR2XDWDZbPPbGBWSHppo8COqZQx1od5y1AdG3z+IPeRHoJloSjF1Yvk7ITRvn/yrFIiNnrpVe7o15IR/GrLcDlRY8YRl9x1ssZ+smcBOUIIvBIbBO/xvOYs7re9XGPnJLx+PP8g0pooFi9Zr8xm21v4mbi9nRdm2UM/Xy0u2A6rdwc1iQP1epJBD/971B4vhRh337YIdKlZq3eGweNesis+c0FjIEkCWwI9ULdNk32NN54v5srXNvSqkUnk79eddD/rPsI7URJvqhnCsKxp2uEB5ZE0Pi31ZKL9fIWtwIDAQAB",
   "browser_specific_settings": {
     "gecko": {
@@ -11,6 +11,8 @@
     }
   },
   "permissions": [
+    "activeTab",
+    "scripting",
     "contextMenus",
     "nativeMessaging",
     "storage"

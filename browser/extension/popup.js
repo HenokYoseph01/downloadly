@@ -2,16 +2,30 @@
 const api = globalThis.browser ?? chrome
 const $ = (selector) => document.querySelector(selector)
 const permission = { permissions: ['downloads'] }
+let serviceOnline
+
+function showService(online) {
+  serviceOnline = online
+  $('#status').textContent = online ? 'Service running' : 'Service stopped'
+  $('#status').classList.toggle('online', online)
+  $('#help').textContent = online
+    ? 'Right-click a direct file link and choose Download with LinuxIDM.'
+    : 'Downloads will wait in the queue. Open the LinuxIDM desktop app and click Start service to run them.'
+  $('#help').classList.toggle('waiting', !online)
+  for (const button of document.querySelectorAll('#candidates .submit-video')) {
+    button.textContent = videoActionLabel()
+  }
+}
+
+function videoActionLabel() {
+  return serviceOnline === false ? 'Add to queue' : 'Download'
+}
 
 async function status() {
   try {
     const result = await api.runtime.sendNativeMessage('org.linuxidm.browser', { cmd: 'status' })
     if (!result.ok) throw Error()
-    $('#status').textContent = result.online ? 'Service running' : 'Service stopped'
-    $('#status').classList.toggle('online', result.online)
-    if (!result.online)
-      $('#help').textContent =
-        'Right-click links to queue them. Start the service in LinuxIDM to download. Automatic capture waits until the service runs.'
+    showService(result.online)
   } catch {
     $('#status').textContent = 'Host unavailable'
     $('#help').textContent =
@@ -28,7 +42,7 @@ async function load() {
     $('#last').textContent = last
     $('#last').hidden = false
   }
-  $('button').disabled = false
+  $('#settings button').disabled = false
   await api.action.setBadgeText({ text: '' })
 }
 
@@ -58,7 +72,7 @@ $('#settings').onsubmit = async (event) => {
     message.textContent = 'Use hostnames without paths or https://.'
     return
   }
-  $('button').disabled = true
+  $('#settings button').disabled = true
   try {
     if (enabled && !(await api.permissions.request(permission))) {
       $('#enabled').checked = false
@@ -72,7 +86,7 @@ $('#settings').onsubmit = async (event) => {
   } catch {
     message.textContent = 'Could not apply settings.'
   } finally {
-    $('button').disabled = false
+    $('#settings button').disabled = false
   }
 }
 status()

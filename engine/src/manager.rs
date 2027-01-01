@@ -131,6 +131,11 @@ impl DownloadManager {
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .ok_or_else(|| ManagerError::Invalid("expected an HTTP or HTTPS URL".into()))?;
         let mut claim = self.store.for_refresh(id)?;
+        if claim.video_height.is_some() {
+            return Err(ManagerError::Invalid(
+                "Add the new stream link as a new video".into(),
+            ));
+        }
         let old = reqwest::Url::parse(&claim.url)
             .map_err(|_| ManagerError::Invalid("invalid original URL".into()))?;
         if old == url {
@@ -188,7 +193,35 @@ impl DownloadManager {
         rename: bool,
     ) -> Result<usize> {
         self.store
-            .enqueue_batch(folder, entries, connections, priority, rename)
+            .enqueue_batch(folder, entries, connections, priority, rename, None)
+            .map(|(renamed, _)| renamed)
+    }
+
+    pub fn enqueue_video(
+        &self,
+        folder: &Path,
+        url: &str,
+        name: &str,
+        height: u32,
+        priority: i32,
+        rename: bool,
+    ) -> Result<i64> {
+        let url = crate::video::manifest_url(url)?;
+        if height == 0 || !name.to_ascii_lowercase().ends_with(".mkv") || name.len() <= 4 {
+            return Err(ManagerError::Invalid(
+                "Choose a resolution and a .mkv file name".into(),
+            ));
+        }
+        self.store
+            .enqueue_batch(
+                folder,
+                &[(url.into(), name.to_owned())],
+                1,
+                priority,
+                rename,
+                Some(height),
+            )
+            .map(|(_, id)| id)
     }
 
     pub async fn resume(
@@ -222,18 +255,20 @@ impl DownloadManager {
         let mut db_error = None;
         let result = interrupt::JOB_STOP
             .scope(Cell::new(false), async {
-                let transfer = LIMITER.scope(
-                    self.limiter.clone(),
-                    download(
-                        &claim.url,
-                        &claim.output,
-                        claim.connections,
-                        |bytes, size, offset, finished| {
-                            snapshot.set((bytes, size));
-                            progress(bytes, size, offset, finished);
-                        },
-                    ),
-                );
+                let transfer = LIMITER.scope(self.limiter.clone(), async {
+                    let report = |bytes, size, offset, finished| {
+                        snapshot.set((bytes, size));
+                        progress(bytes, size, offset, finished);
+                    };
+                    match claim.video_height {
+                        Some(height) => {
+                            crate::video::download(&claim.url, &claim.output, height, report).await
+                        }
+                        None => {
+                            download(&claim.url, &claim.output, claim.connections, report).await
+                        }
+                    }
+                });
                 tokio::pin!(transfer);
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

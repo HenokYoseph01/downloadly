@@ -61,6 +61,8 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
   if (tab?.incognito) return report('Private browsing is excluded.', false)
   const url = direct(info.linkUrl || info.srcUrl)
   if (!url) return report('Select a direct HTTP or HTTPS link.', false)
+  if (/\.(m3u8|mpd)$/i.test(url.pathname))
+    return report('Open the LinuxIDM toolbar and choose Find videos to select quality.', false)
   const result = await submit(url, false)
   return report(result.ok ? confirmation(result) : result.error, !!result.ok)
 })
@@ -77,6 +79,7 @@ function matches(item, settings) {
     return false
   const url = direct(item.url)
   if (!url || (item.finalUrl && direct(item.finalUrl)?.href !== url.href)) return false
+  if (/\.(m3u8|mpd)$/i.test(url.pathname)) return false
   const domains = [url.hostname, direct(item.referrer)?.hostname]
     .filter(Boolean)
     .map((h) => h.replace(/\.$/, ''))

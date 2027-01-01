@@ -369,3 +369,46 @@ fn full_response_after_verification_cannot_truncate_saved_data() {
 mod daemon;
 #[path = "manager/management.rs"]
 mod management;
+
+#[test]
+fn video_preflight_can_pause_and_never_publishes_a_protected_manifest() {
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/demo.m3u8?secret=123",
+        listener.local_addr().unwrap()
+    );
+    let db = f.manager();
+    let id = db
+        .enqueue_video(&f.0, &url, "demo.mkv", 360, 0, false)
+        .unwrap();
+    let mut worker = f.cli().arg("run").spawn().unwrap();
+    let (stalled, _) = accept(&listener);
+    db.pause(id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "pause blocked on the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stalled);
+    let job = &db.jobs().unwrap()[0];
+    assert_eq!(job.status, Status::Paused);
+    assert_eq!(job.bytes, 0);
+    db.requeue(id).unwrap();
+    let mut worker = f.cli().arg("run").spawn().unwrap();
+    let (mut socket, request) = accept(&listener);
+    assert!(request.contains("/demo.m3u8?secret=123"));
+    let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXT-X-ENDLIST\n";
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    worker.wait().unwrap();
+    let job = &db.jobs().unwrap()[0];
+    assert_eq!(job.status, Status::Failed);
+    assert!(job.error.as_ref().unwrap().contains("unprotected"));
+    assert!(!job.output.exists());
+    assert!(!format!("{:?}", db.errors(id).unwrap()).contains("secret"));
+}

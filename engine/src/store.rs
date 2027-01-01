@@ -48,6 +48,8 @@ pub struct Job {
     #[serde(with = "wire_path")]
     pub output: PathBuf,
     pub source: String,
+    #[serde(default)]
+    pub video_height: Option<u32>,
     pub status: Status,
     pub connections: usize,
     pub priority: i32,
@@ -71,6 +73,7 @@ pub(crate) struct Claim {
     pub id: i64,
     pub output: PathBuf,
     pub url: String,
+    pub video_height: Option<u32>,
     pub connections: usize,
     pub bytes: u64,
     pub size: Option<u64>,
@@ -128,6 +131,16 @@ impl Store {
         Self::migrate_ids(&db)?;
         db.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS videos (
+                job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                height INTEGER NOT NULL CHECK(height > 0),
+                manifest TEXT
+            );
+            CREATE TRIGGER IF NOT EXISTS forget_finished_manifest
+            AFTER UPDATE OF status ON jobs WHEN NEW.status IN ('completed','cancelled')
+            BEGIN
+                UPDATE videos SET manifest=NULL WHERE job_id=NEW.id;
+            END;
             CREATE TABLE IF NOT EXISTS preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
             );
@@ -354,10 +367,10 @@ impl Store {
     }
 
     fn lock_job(&self, id: i64, allow_queued: bool) -> Result<Claim> {
-        let (url, output, connections, bytes, size, elapsed_ms) = self
+        let (url, output, connections, bytes, size, elapsed_ms, video_height) = self
             .db
             .query_row(
-                "SELECT url, output, connections,bytes,size,coalesce(elapsed_ms,0) FROM jobs
+                "SELECT coalesce(manifest,url), output, connections,bytes,size,coalesce(elapsed_ms,0), height FROM jobs LEFT JOIN videos ON job_id=id
             WHERE id=?1 AND (status IN ('paused','failed') OR (?2 AND status='queued'))",
                 params![id, allow_queued],
                 |r| {
@@ -368,6 +381,7 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
@@ -379,6 +393,7 @@ impl Store {
         Ok(Claim {
             id,
             url,
+            video_height,
             output: OsString::from_vec(output).into(),
             connections,
             bytes,
@@ -497,8 +512,8 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<Job>> {
         let mut query = self.db.prepare(
-            "SELECT id,output,status,connections,priority,bytes,size,created_at,finished_at,error,source,elapsed_ms
-            FROM jobs ORDER BY priority DESC,id",
+            "SELECT id,output,status,connections,priority,bytes,size,created_at,finished_at,error,source,elapsed_ms,height
+            FROM jobs LEFT JOIN videos ON job_id=id ORDER BY priority DESC,id",
         )?;
         let jobs = query
             .query_map([], |r| {
@@ -526,6 +541,7 @@ impl Store {
                     error: r.get(9)?,
                     source: r.get(10)?,
                     elapsed_ms: r.get(11)?,
+                    video_height: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

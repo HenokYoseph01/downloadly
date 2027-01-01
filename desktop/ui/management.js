@@ -111,7 +111,7 @@ function showMenu(id, x, y, anchor) {
       notify(e)
     }
   })
-  if (['Paused', 'Failed'].includes(job.status) && !verifying.has(id))
+  if (!job.video_height && ['Paused', 'Failed'].includes(job.status) && !verifying.has(id))
     option('Refresh download URL', 'retry', () => refreshLink(job))
   option('Properties', 'info', () => details(id))
   if (removable(job)) {
@@ -210,6 +210,7 @@ function editDownload(job) {
   modal('Edit download')
   paragraph(nameOf(job))
   const connections = editField('Connections', 'number', job.connections, 1, 16)
+  connections.disabled = !!job.video_height
   const priority = editField(
     'Priority · higher numbers start first',
     'number',
@@ -218,7 +219,9 @@ function editDownload(job) {
     2147483647,
   )
   paragraph(
-    'Changes apply on the next attempt. Existing partial files keep their original segment layout.',
+    job.video_height
+      ? 'FFmpeg manages stream connections.'
+      : 'Changes apply on the next attempt. Existing partial files keep their original segment layout.',
   )
   action('Cancel', '', () => info.close())
   action('Save changes', 'primary', () => {
@@ -230,7 +233,8 @@ function editDownload(job) {
         priority: priority.valueAsNumber,
       })
   })
-  connections.focus()
+  if (job.video_height) priority.focus()
+  else connections.focus()
 }
 function refreshLink(job) {
   modal('Refresh download URL')
@@ -267,15 +271,65 @@ function linkName(value) {
     .trim()
   return name.startsWith('.') ? '_' + name : name || 'download'
 }
+function isStream(value) {
+  try {
+    return /\.(m3u8|mpd)$/i.test(new URL(value).pathname)
+  } catch {
+    return false
+  }
+}
+
+let streamRevision = 0
+function updateStream() {
+  streamRevision++
+  const batch = !$('#urls').disabled
+  const stream = !batch && isStream($('#url').value)
+  const quality = $('#quality')
+  $('#stream-note').hidden = !stream
+  $('#connections').disabled = stream
+  $('#connections').parentElement.hidden = stream
+  quality.parentElement.hidden = !stream
+  quality.disabled = true
+  quality.replaceChildren(new Option('Check to see options', ''))
+  $('#submit').disabled = changing
+  $('#submit').textContent = stream
+    ? 'Check quality'
+    : online
+      ? batch
+        ? 'Start downloads'
+        : 'Start download'
+      : 'Add to queue'
+}
+async function checkQuality(url) {
+  const revision = ++streamRevision
+  const submit = $('#submit')
+  const quality = $('#quality')
+  submit.disabled = true
+  submit.textContent = 'Checking…'
+  try {
+    const heights = await invoke('video_qualities', { url })
+    if (revision !== streamRevision || !add.open) return
+    quality.replaceChildren(...heights.map((h) => new Option(h + 'p', h)))
+    quality.disabled = false
+    submit.textContent = online ? 'Start download' : 'Add to queue'
+    quality.focus()
+  } catch (error) {
+    if (revision !== streamRevision || !add.open) return
+    submit.textContent = 'Check quality'
+    notify(error)
+  } finally {
+    if (revision === streamRevision) submit.disabled = false
+  }
+}
 function linkMode(batch) {
   $('#add h3').textContent = batch ? 'Add multiple downloads' : 'New download'
-  $('#submit').textContent = online ? (batch ? 'Start downloads' : 'Start download') : 'Add to queue'
   $('#one-link').setAttribute('aria-pressed', String(!batch))
   $('#many-links').setAttribute('aria-pressed', String(batch))
   for (const input of [$('#url'), $('#filename'), $('#urls')]) {
     input.disabled = (input.id === 'urls') !== batch
     input.parentElement.hidden = input.disabled
   }
+  updateStream()
   $('#add .message').hidden = true
   if (add.open) $(batch ? '#urls' : '#url').focus()
 }
@@ -312,6 +366,8 @@ $('#form').onsubmit = (e) => {
     .map((v) => v.trim())
     .filter(Boolean)
   if (!values.length || values.length > 200) return notify('Enter 1 to 200 links.')
+  if (batch && values.some(isStream)) return notify('Add streams one at a time to choose video quality.')
+  if (!batch && isStream(values[0]) && !$('#quality').value) return checkQuality(values[0])
   const folder = $('#folder').value.trim()
   if (!folder.startsWith('/')) return notify('Enter an absolute folder path.')
   const entries = []
@@ -323,6 +379,18 @@ $('#form').onsubmit = (e) => {
     } catch {
       return notify('Check the direct link on line ' + (i + 1) + '.')
     }
+  }
+  if (!batch && isStream(values[0])) {
+    const [url, name] = entries[0]
+    return manage({
+      cmd: 'video',
+      folder,
+      url,
+      name,
+      height: Number($('#quality').value),
+      priority: Number($('#priority').value),
+      rename: $('#rename').checked,
+    })
   }
   manage({
     cmd: 'import',
