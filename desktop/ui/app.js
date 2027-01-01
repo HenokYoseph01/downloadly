@@ -60,7 +60,7 @@ const types = [
 ]
 const states = {
   Running: ['Downloading', 'download', 'var(--accent)'],
-  Completed: ['Completed', 'check', 'var(--accent)'],
+  Completed: ['Completed', 'check', 'var(--success)'],
   Paused: ['Paused', 'pause', 'var(--peach)'],
   Failed: ['Failed', 'error', 'var(--red)'],
   Queued: ['Queued', 'clock'],
@@ -487,12 +487,12 @@ for (const [picker, field] of [
   }
 }
 
-function applyAppearance({ light, accent }) {
+function applyAppearance({ light, color_theme }) {
   document.documentElement.classList.toggle('light', light)
-  document.documentElement.dataset.accent = accent || 'mint'
+  document.documentElement.dataset.accent = color_theme || 'mint'
 }
 function chosenAppearance() {
-  return { light: $('#light').checked, accent: $('#palette input:checked').value }
+  return { light: $('#light').checked, color_theme: $('#palette input:checked').value }
 }
 function applyPreferences(value) {
   config = value.preferences
@@ -512,7 +512,7 @@ async function loadPreferences(show = false) {
     $('#speed-limit').value = config.speed_kbps
     $('#startup').checked = value.startup
     for (const radio of document.querySelectorAll('#palette input'))
-      radio.checked = radio.value === (config.accent || 'mint')
+      radio.checked = radio.value === (config.color_theme || 'mint')
     for (const key of ['light', 'notifications', 'tray']) $('#' + key).checked = config[key]
     $('#preferences .message').hidden = true
     prefs.showModal()

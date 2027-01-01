@@ -68,8 +68,10 @@ Click the gear at the bottom left or press **Ctrl+,**. Save changes to apply
 them across restarts. The defaults keep the dark theme with one connection
 per file, two simultaneous downloads and unlimited speed.
 
-- **Color theme** offers Mint, Ocean, Iris, Rose, Amber and Lime. Preview
-  each in light or dark mode. **Cancel** or Escape restores the saved look.
+- **Color theme** offers Mint, Ocean, Iris, Rose, Crimson, Amber and Lime.
+  Each color has a lighter shade for dark mode and a deeper shade for light
+  mode. Toggle **Light theme** to preview both. **Cancel** or Escape
+  restores the saved look.
 - The default folder and connection count prefill the new download form.
   The CLI uses the connection count unless you pass `--connections`.
   Relative CLI paths still use your current working directory.

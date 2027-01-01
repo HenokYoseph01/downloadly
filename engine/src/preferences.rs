@@ -10,6 +10,7 @@ pub enum Accent {
     Ocean,
     Iris,
     Rose,
+    Crimson,
     Amber,
     Lime,
 }
@@ -24,6 +25,9 @@ pub struct Preferences {
     pub notifications: bool,
     pub tray: bool,
     pub light: bool,
+    // The original service rejects unknown values of "accent". A new key
+    // lets it ignore newer colors while we can still read every old choice.
+    #[serde(rename = "color_theme", alias = "accent")]
     pub accent: Accent,
 }
 

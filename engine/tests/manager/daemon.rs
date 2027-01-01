@@ -234,11 +234,19 @@ fn color_themes_round_trip_and_older_settings_default_to_mint() {
     let f = Fixture::new();
     let mut prefs: Preferences = serde_json::from_str(r#"{"light":true,"jobs":3}"#).unwrap();
     assert_eq!(prefs.accent, Accent::Mint);
+    let old: Preferences = serde_json::from_str(r#"{"accent":"rose"}"#).unwrap();
+    assert_eq!(old.accent, Accent::Rose);
     assert!(serde_json::from_str::<Preferences>(r#"{"accent":"unknown"}"#).is_err());
-    for color in ["mint", "ocean", "iris", "rose", "amber", "lime"] {
+    for color in ["mint", "ocean", "iris", "rose", "crimson", "amber", "lime"] {
         prefs.accent = serde_json::from_value(serde_json::json!(color)).unwrap();
-        f.manager().save_preferences(&prefs).unwrap();
-        assert_eq!(f.manager().preferences().unwrap(), prefs);
+        let encoded = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(encoded["color_theme"], color);
+        assert!(encoded.get("accent").is_none());
+        for light in [false, true] {
+            prefs.light = light;
+            f.manager().save_preferences(&prefs).unwrap();
+            assert_eq!(f.manager().preferences().unwrap(), prefs);
+        }
     }
 }
 

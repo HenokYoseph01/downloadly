@@ -165,7 +165,7 @@ async fn persist(dir: &Path, preferences: Preferences) -> linuxidm::Result<()> {
             }
         }
     }
-    // Older Configure handlers ignore unknown fields such as accent.
+    // Older Configure handlers ignore the new color_theme field.
     if manager.preferences()? != preferences {
         manager.save_preferences(&preferences)?;
     }
