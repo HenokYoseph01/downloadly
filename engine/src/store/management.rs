@@ -93,6 +93,7 @@ impl Store {
                     tx.execute("DELETE FROM errors WHERE job_id=?1", [id])?;
                     tx.execute("DELETE FROM jobs WHERE id=?1", [id])?;
                     let _ = fs::remove_file(self.lock_path(id));
+                    crate::video::clear(&self.stream_cache(id));
                 }
                 _ => continue,
             }
@@ -140,7 +141,9 @@ impl Store {
              error=NULL,finished_at=NULL WHERE id=?1",
             [id],
         )?;
-        if claim.video_height.is_none() && !crate::partial::Partial::absent(&claim.output)? {
+        if claim.video_height.is_some() {
+            crate::video::clear(&self.stream_cache(id));
+        } else if !crate::partial::Partial::absent(&claim.output)? {
             // Verify ownership and obtain the partial file lock before truncation.
             let mut part = crate::partial::Partial::existing(&url, &claim.output)?;
             part.reset_for_restart(&url)?;

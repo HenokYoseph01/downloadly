@@ -3,9 +3,10 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
-const script = fs.readFileSync(__dirname + '/extension/background.js', 'utf8')
+const overlaySettings = fs.readFileSync(__dirname + '/extension/overlay-settings.js', 'utf8')
+const script = overlaySettings + '\n' + fs.readFileSync(__dirname + '/extension/background.js', 'utf8')
 
-function extension(reply, enabled = true, online = true) {
+function extension(reply, enabled = true, online = true, prefs = {}) {
   const calls = []
   const settings = { enabled, types: ['zip', 'tar.gz'], excluded: ['private.example'] }
   const event = () => ({
@@ -18,7 +19,9 @@ function extension(reply, enabled = true, online = true) {
   })
   const chrome = {
     runtime: {
+      id: 'test',
       onInstalled: event(),
+      onMessage: event(),
       async sendNativeMessage(host, message) {
         assert.equal(host, 'org.linuxidm.browser')
         if (message.cmd === 'status') return { ok: true, online }
@@ -31,14 +34,14 @@ function extension(reply, enabled = true, online = true) {
     storage: {
       local: {
         get() {
-          return { settings }
+          return { settings, ...prefs }
         },
         set({ last }) {
           assert.ok(!last.includes('token'))
         },
       },
     },
-    permissions: { onAdded: event(), onRemoved: event() },
+    permissions: { contains: async () => true, onAdded: event(), onRemoved: event() },
     contextMenus: { onClicked: event(), removeAll() {}, create() {} },
     downloads: {
       onCreated: event(),
@@ -56,6 +59,7 @@ function extension(reply, enabled = true, online = true) {
   vm.runInNewContext(script, { chrome, URL })
   return {
     calls,
+    overlay: chrome.runtime.onMessage.listener,
     click: chrome.contextMenus.onClicked.listener,
     download: chrome.downloads.onCreated.listener,
   }
@@ -131,7 +135,7 @@ function scan(players, links, resources) {
     performance: { getEntriesByType: () => resources.map((name) => ({ name })) },
     $: () => ({}),
   }
-  vm.runInNewContext(fs.readFileSync(__dirname + '/extension/videos.js', 'utf8'), context)
+  vm.runInNewContext(fs.readFileSync(__dirname + '/extension/video-ui.js', 'utf8'), context)
   return Array.from(context.findVideos())
 }
 
@@ -187,4 +191,101 @@ test('video buttons distinguish waiting for the desktop service from downloading
   context.showService(true)
   assert.equal(button.textContent, 'Download')
   assert.equal(nodes['#status'].textContent, 'Service running')
+})
+
+test('overlay relay rejects other senders, frames, private tabs and excluded hosts', async () => {
+  const { overlay, calls } = extension({ ok: true, id: 2, online: true })
+  const sender = { id: 'test', tab: {}, frameId: 0, url: 'https://video.example/' }
+  const message = {
+    linuxidm: { cmd: 'audio', url: 'https://cdn.example/demo.mpd#t=1', output: '/tmp/test' },
+  }
+  for (const override of [
+    { id: 'other' },
+    { frameId: 1 },
+    { tab: { incognito: true } },
+    { url: 'file:///tmp/foo' },
+  ]) {
+    assert.equal(
+      overlay(message, { ...sender, ...override }, () => assert.fail()),
+      false,
+    )
+  }
+  const excluded = await new Promise((resolve) =>
+    overlay(message, { ...sender, url: 'https://private.example/' }, resolve),
+  )
+  assert.equal(excluded.ok, false)
+  assert.equal(calls.length, 0)
+  const reply = await new Promise((resolve) => overlay(message, sender, resolve))
+  assert.equal(reply.id, 2)
+  assert.deepEqual({ ...calls[0] }, { cmd: 'audio', url: 'https://cdn.example/demo.mpd' })
+})
+
+test('the floating button is active on normal pages without a site prompt', async () => {
+  const manifest = JSON.parse(fs.readFileSync(__dirname + '/extension/manifest.json'))
+  const overlay = manifest.content_scripts.find((script) => script.js.includes('overlay.js'))
+  assert.deepEqual(overlay.matches, ['http://*/*', 'https://*/*'])
+  assert.ok(!overlay.all_frames)
+  const prefs = {}
+  const context = { chrome: { storage: { local: { get: async () => prefs } } } }
+  vm.runInNewContext(overlaySettings, context)
+  const active = async (host) => (await context.overlaySettings(host)).enabled
+  assert.equal(await active('one.example'), true)
+  assert.deepEqual(prefs, {})
+  prefs['hideVideo:one.example'] = true
+  assert.equal(await active('one.example'), false)
+  assert.equal(await active('two.example'), true)
+  prefs.videoButton = false
+  assert.equal(await active('two.example'), false)
+  delete prefs.videoButton
+  assert.equal(await active('one.example'), false)
+  prefs.settings = { excluded: ['example.org'] }
+  assert.equal(await active('video.example.org'), false)
+})
+
+test('disabled floating buttons cannot forward requests from existing tabs', async () => {
+  for (const prefs of [{ videoButton: false }, { 'hideVideo:video.example': true }]) {
+    const { overlay, calls } = extension(null, false, true, prefs)
+    const sender = { id: 'test', tab: {}, frameId: 0, url: 'https://video.example/' }
+    const message = { linuxidm: { cmd: 'add', url: 'https://cdn.example/demo.mp4' } }
+    const reply = await new Promise((resolve) => overlay(message, sender, resolve))
+    assert.equal(reply.ok, false)
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('popup saves site switches without asking for permission or reading the tab URL', async () => {
+  const prefs = {}
+  const nodes = {}
+  const chrome = {
+    tabs: {
+      query: async () => [{ id: 1, incognito: false }],
+      sendMessage: async (_, message) => {
+        assert.equal(message.cmd, 'overlayHost')
+        return 'watch.example'
+      },
+    },
+    storage: {
+      local: {
+        get: async () => prefs,
+        set: async (patch) => Object.assign(prefs, patch),
+        remove: async (key) => delete prefs[key],
+      },
+      onChanged: { addListener() {} },
+    },
+  }
+  const context = { chrome, api: chrome, $: (selector) => (nodes[selector] ??= {}) }
+  vm.runInNewContext(
+    overlaySettings + '\n' + fs.readFileSync(__dirname + '/extension/videos.js', 'utf8'),
+    context,
+  )
+  await new Promise(setImmediate)
+  const site = nodes['#overlay']
+  assert.equal(site.checked, true)
+  assert.equal(nodes['#overlay-setting'].hidden, false)
+  site.checked = false
+  await site.onchange()
+  assert.deepEqual(prefs, { 'hideVideo:watch.example': true })
+  site.checked = true
+  await site.onchange()
+  assert.deepEqual(prefs, {})
 })

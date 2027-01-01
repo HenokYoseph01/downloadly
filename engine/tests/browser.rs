@@ -17,6 +17,7 @@ impl Profile {
         let prefs = Preferences {
             directory: Some(profile.0.clone()),
             connections: 4,
+            auto_start: false,
             ..Default::default()
         };
         profile.db().save_preferences(&prefs).unwrap();
@@ -66,7 +67,7 @@ fn manual_browser_links_appear_in_the_same_queue_without_starting_it() {
         json!({"cmd":"add","url":"https://example.org/My%20file.zip?token=private#fragment"});
     assert_eq!(
         p.send(&[CHROME], json!({"cmd":"status"})),
-        json!({"ok":true,"online":false})
+        json!({"ok":true,"online":false,"autoStart":false})
     );
     let result = p.send(&["/tmp/host.json", FIREFOX], link.clone());
     assert_eq!(result, json!({"ok":true,"online":false,"id":1}));
@@ -152,4 +153,35 @@ fn video_jobs_keep_the_resolution_and_scrub_manifest_links() {
     ] {
         assert_eq!(profile.send(&[CHROME], msg)["ok"], false);
     }
+}
+
+#[test]
+fn upgrades_positive_only_video_table_without_losing_queued_streams() {
+    let profile = Profile::new("upgrade");
+    let url = "https://example.org/hls.m3u8?token=hidden";
+    let db = profile.db();
+    let id = db
+        .enqueue_video(&profile.0, url, "clip.mkv", 360, 0, false)
+        .unwrap();
+    drop(db);
+    let old = rusqlite::Connection::open(profile.0.join("linuxidm/downloads.sqlite3")).unwrap();
+    old.execute_batch(
+        "DROP TRIGGER forget_finished_manifest;
+        ALTER TABLE videos RENAME TO temp_videos;
+        CREATE TABLE videos(job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        height INTEGER NOT NULL CHECK(height > 0), manifest TEXT);
+        INSERT INTO videos SELECT * FROM temp_videos;
+        DROP TABLE temp_videos;",
+    )
+    .unwrap();
+    drop(old);
+    let db = profile.db();
+    assert_eq!(db.link(id).unwrap(), url);
+    assert_eq!(db.jobs().unwrap()[0].video_height, Some(360));
+    let audio = db
+        .enqueue_video(&profile.0, url, "clip.mka", 0, 0, false)
+        .unwrap();
+    db.cancel(audio).unwrap();
+    assert!(!db.link(audio).unwrap().contains("hidden"));
+    assert_eq!(db.link(id).unwrap(), url);
 }

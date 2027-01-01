@@ -49,6 +49,7 @@ pub struct Job {
     pub output: PathBuf,
     pub source: String,
     #[serde(default)]
+    /// Zero selects the audio track only. None is an ordinary file.
     pub video_height: Option<u32>,
     pub status: Status,
     pub connections: usize,
@@ -73,6 +74,7 @@ pub(crate) struct Claim {
     pub id: i64,
     pub output: PathBuf,
     pub url: String,
+    /// Zero selects the audio track only. None is an ordinary file.
     pub video_height: Option<u32>,
     pub connections: usize,
     pub bytes: u64,
@@ -129,11 +131,20 @@ impl Store {
         // Never reuse a removed ID. A desktop window may still have that ID
         // selected when another client removes the last history entry.
         Self::migrate_ids(&db)?;
-        db.execute_batch(
+        // Phase 4 required positive heights. Preserve its jobs and private links.
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        let old:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='videos' AND instr(sql,'CHECK(height > 0)')>0)",[],|r|r.get(0))?;
+        if old {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS forget_finished_manifest;
+                ALTER TABLE videos RENAME TO videos_old;",
+            )?;
+        }
+        tx.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS videos (
                 job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-                height INTEGER NOT NULL CHECK(height > 0),
+                height INTEGER NOT NULL CHECK(height >= 0),
                 manifest TEXT
             );
             CREATE TRIGGER IF NOT EXISTS forget_finished_manifest
@@ -158,6 +169,10 @@ impl Store {
                 message TEXT NOT NULL
             );",
         )?;
+        if old {
+            tx.execute_batch("INSERT INTO videos SELECT job_id,height,manifest FROM videos_old; DROP TABLE videos_old;")?;
+        }
+        tx.commit()?;
         let store = Store {
             db,
             dir: dir.to_owned(),
@@ -195,6 +210,10 @@ impl Store {
             &self.db,
             TransactionBehavior::Immediate,
         )?)
+    }
+
+    pub(crate) fn stream_cache(&self, id: i64) -> PathBuf {
+        self.dir.join(format!("stream-{id}"))
     }
 
     fn lock_path(&self, id: i64) -> PathBuf {
@@ -454,6 +473,15 @@ impl Store {
                 "unknown job {id} or invalid state transition"
             )));
         }
+        if cancel
+            && self.db.query_row(
+                "SELECT status='cancelled' FROM jobs WHERE id=?1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            crate::video::clear(&self.stream_cache(id));
+        }
         Ok(())
     }
 
@@ -507,6 +535,9 @@ impl Store {
         }
         let _ = fs::remove_file(self.lock_path(claim.id));
         tx.commit()?;
+        if claim.video_height.is_some() && matches!(status, "completed" | "cancelled") {
+            crate::video::clear(&self.stream_cache(claim.id));
+        }
         Ok(())
     }
 

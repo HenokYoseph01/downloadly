@@ -58,7 +58,7 @@ const library = [
 ]
 const types = [
   ['Videos', 'video', '#b99aff', 'mp4 mkv webm mov avi m4v flv mpeg ts'],
-  ['Audio', 'music', '#ff94b2', 'mp3 m4a wav flac aac ogg opus'],
+  ['Audio', 'music', '#ff94b2', 'mp3 m4a mka wav flac aac ogg opus'],
   ['Archives', 'archive', '#ffba73', 'zip 7z rar tar gz bz2 xz zst iso deb rpm'],
   ['Documents', 'document', '#79adff', 'pdf doc docx xls xlsx txt md odt epub ppt pptx csv html'],
   ['Images', 'image', '#6cddcf', 'jpg png jpeg gif svg avif webp tiff bmp'],
@@ -288,7 +288,10 @@ function render() {
   $('#offline span').textContent =
     upgrade === 'pending'
       ? 'The service will update automatically when the queue is idle. Downloads can continue.'
-      : upgrade || 'The background service is stopped. New downloads will wait in the queue.'
+      : upgrade ||
+        (config.auto_start
+          ? 'The next download will start the service and run the queue.'
+          : 'The background service is stopped. New downloads will wait in the queue.')
   $('#start').hidden = online
   $('#heading').textContent = selected[0]
   const query = search.value.toLowerCase().trim()
@@ -435,8 +438,8 @@ function details(id) {
   describe('Active time', elapsed(job.elapsed_ms))
   if (job.status === 'Completed' && job.finished_at)
     describe('Finished', new Date(job.finished_at * 1000).toLocaleString())
-  if (job.video_height)
-    describe('Video', job.video_height + 'p · MKV' + (cancellable(job) ? ' · Resuming starts over' : ''))
+  if (job.video_height === 0) describe('Audio', 'Audio only · MKA')
+  else if (job.video_height) describe('Video', job.video_height + 'p · MKV')
   else describe('Connections', job.connections)
   describe('Priority', job.priority)
   describe('Added', new Date(job.created_at * 1000).toLocaleString())
@@ -455,7 +458,9 @@ function newDownload() {
   $('#add .message').hidden = true
   $('#notice').textContent = online
     ? ''
-    : 'The service is stopped. Your file will wait in the queue until you start it.'
+    : config.auto_start
+      ? 'Starting this download also starts other queued jobs.'
+      : 'The service is stopped. Your file will wait in the queue until you start it.'
   add.showModal()
 }
 let suggested = ''
@@ -520,6 +525,7 @@ async function loadPreferences(show = false) {
     $('#job-limit').value = !value.saved && online ? limit : config.jobs
     $('#speed-limit').value = config.speed_kbps
     $('#startup').checked = value.startup
+    $('#auto-start').checked = config.auto_start !== false
     for (const radio of document.querySelectorAll('#palette input'))
       radio.checked = radio.value === (config.color_theme || 'mint')
     for (const key of ['light', 'notifications', 'tray']) $('#' + key).checked = config[key]
@@ -541,6 +547,7 @@ $('#preferences-form').onsubmit = async (event) => {
       connections: Number($('#default-connections').value),
       jobs: Number($('#job-limit').value),
       speed_kbps: Number($('#speed-limit').value),
+      auto_start: $('#auto-start').checked,
       notifications: $('#notifications').checked,
       tray: $('#tray').checked,
       ...chosenAppearance(),

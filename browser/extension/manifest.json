@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinuxIDM",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "description": "Find videos on the current tab or send direct links to LinuxIDM. Optionally capture selected downloads.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArG1mYiAdez7xMuZ/fU84+l2n1tjx5iq7QddfIyStV82wMvVR2XDWDZbPPbGBWSHppo8COqZQx1od5y1AdG3z+IPeRHoJloSjF1Yvk7ITRvn/yrFIiNnrpVe7o15IR/GrLcDlRY8YRl9x1ssZ+smcBOUIIvBIbBO/xvOYs7re9XGPnJLx+PP8g0pooFi9Zr8xm21v4mbi9nRdm2UM/Xy0u2A6rdwc1iQP1epJBD/971B4vhRh337YIdKlZq3eGweNesis+c0FjIEkCWwI9ULdNk32NN54v5srXNvSqkUnk79eddD/rPsI7URJvqhnCsKxp2uEB5ZE0Pi31ZKL9fIWtwIDAQAB",
   "browser_specific_settings": {
@@ -17,12 +17,20 @@
     "nativeMessaging",
     "storage"
   ],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["overlay-settings.js", "video-ui.js", "overlay.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "optional_permissions": [
     "downloads"
   ],
   "background": {
     "service_worker": "background.js",
     "scripts": [
+      "overlay-settings.js",
       "background.js"
     ]
   },

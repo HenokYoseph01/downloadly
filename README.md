@@ -80,7 +80,7 @@ timing starts with their first attempt after the upgrade.
 ### Background service updates
 
 The desktop applies settings live when the running service supports them.
-If it finds an older service without live settings, it waits for all running
+If it finds an older service without current stream support, it waits for all running
 and queued downloads to finish or be paused, then replaces the service using
 the updated desktop executable. This continues even if you close the window.
 You can save preferences while waiting. Paused jobs stay paused and a stopped
@@ -106,8 +106,14 @@ per file, two simultaneous downloads and unlimited speed.
 - **Simultaneous downloads** changes the service's job limit live. Lowering
   it allows current transfers to finish before more jobs start.
 - **Speed limit** is in decimal KB/s (1,000 bytes per second). Enter 0 for
-  unlimited. The daemon shares the cap across direct downloads and their segments.
+  unlimited. The daemon shares the cap across direct files and cached stream segments.
   Each independent foreground CLI process has its own budget.
+- **Start service on download** is enabled by default. Adding a new download
+  from the desktop or browser starts the background service if needed. This
+  processes **all queued jobs**, including previously queued files. Paused
+  jobs stay paused. Turn this off for manual queueing while the service is
+  stopped. Opening the app, scanning a page and checking quality do not
+  start the queue. CLI `add` still just queues a download.
 - **Download notifications** uses `notify-send` on completion or failure.
   **Close to system tray** hides the window and provides a menu for showing
   or quitting it. The desktop environment must support AppIndicator.
@@ -127,20 +133,23 @@ sudo apt install ffmpeg
 ```
 
 - **Desktop** — Paste a stream link into **New download → Single link**.
-  Click **Check quality**, select a resolution and confirm the MKV file name.
-  Add one stream at a time. Start the service if it is stopped.
-- **Browser** — After [installing the host](#install-for-your-user), open
-  the LinuxIDM toolbar popup on a video page and click **Find videos**.
-  Try starting playback first. Choose **Download** for a direct file or
-  **Check quality** for a stream. Pick the resolution and click **Download**.
-  If the button says **Add to queue**, click it, then open the desktop app
-  and choose **Start service** to run the waiting downloads.
-  After updating the host, reload the unpacked extension and reopen LinuxIDM.
+  Click **Check quality** and choose a resolution or **Audio only**. For
+  direct MP4, M4V, MOV, WebM, MKV and OGV links, the form also offers
+  **Save audio only**. The service downloads the full direct file temporarily
+  to extract its audio. Add one stream at a time.
+- **Browser** — [Install the host](#install-for-your-user), reload the
+  extension and reopen the desktop app. Use **Find videos** for a one-time
+  scan. The floating button is enabled by default. Reload any existing video
+  tabs, hover over a video and click **Download video**. Turn off **Show on
+  this site** to hide it for one hostname, or **Floating video button** to
+  hide it everywhere. Both switches save immediately. Use **Check quality** on a stream, choose the format, then click
+  **Download**. Direct files offer the original or audio only. When manual
+  queueing is enabled, **Add to queue** waits for **Start service**.
 - **Try it locally** — From the repository root run
   `python3 browser/video_demo.py`. Open the printed address in Chrome or
-  paste the printed HLS link into LinuxIDM. The sample contains a four-second
-  test pattern and silent audio. You should see 360p and 180p. Leave the
-  terminal open until the download finishes, then press Ctrl+C.
+  paste the printed HLS link into LinuxIDM. The four-second test pattern
+  has silent audio. Choose 360p, 180p or audio only. Leave the terminal
+  open until the download finishes, then press Ctrl+C.
 
 The scan checks the current page's video elements, direct links and visible
 stream resource URLs. It can miss embedded players, opaque blob URLs and
@@ -148,20 +157,30 @@ sites with custom playback systems. Use links you have permission to download.
 Live, encrypted, DRM-protected and login-dependent streams are unsupported.
 Pasting a watch page URL does not extract its videos.
 
-LinuxIDM checks the stream again when the queue starts it. It uses
+Stream sizes marked with ≈ are estimates from duration and advertised
+bitrate. When bitrate is unavailable the size is omitted. LinuxIDM uses
 [FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Stream-selection)
-to copy the chosen video and a matching audio track when available into a
-single MKV file. The service tracks bytes and active time. FFmpeg manages
-its own connections outside the direct download speed cap. Pausing discards
-the temporary stream file and resuming starts at the beginning. A changed
-or expired manifest may require adding a fresh link.
+to save video and audio in MKV or just the audio in MKA, without re-encoding.
+
+### Resuming streams
+
+For finite HLS playlists with TS or fragmented MP4 segments and single-period
+MP4 DASH streams with a SegmentTimeline, LinuxIDM saves completed segments in
+`stream-<job ID>` in the private state directory. Resume verifies the playlist,
+segment addresses and saved data before continuing. An interrupted segment
+is requested again. Use **Restart download** if the playlist changed.
+Allow space for both cached media and the final file during processing.
+Completion, cancellation, restart and history removal clear the cached data.
+
+Other supported layouts, including HLS byte ranges or separate audio groups,
+fall back to FFmpeg. They start over on resume and use FFmpeg's own connections
+outside the shared speed cap. Expired links may require a new download.
 
 ## Browser integration
 
 Right-click a direct HTTP or HTTPS link, image, audio or video and select
 **Download with LinuxIDM**. The toolbar icon shows the most recent result and
-whether the service is running. Manual requests join the shared queue even
-when the service is stopped. Start it in the desktop app when you're ready.
+whether the service is running. New downloads start the service by default.
 
 ### Install for your user
 
@@ -183,7 +202,7 @@ or running desktop window is required.
    In Firefox, use `about:debugging#/runtime/this-firefox` → **Load Temporary
    Add-on** and select `browser/extension/manifest.json` again after each
    browser restart.
-2. Open the LinuxIDM toolbar popup. **Service stopped** means the host is
+2. Open the LinuxIDM toolbar popup. **Auto-start on** or **Service stopped** means the host is
    connected. If it says **Host unavailable**, check your installation and
    browser profile. The installer targets standard Linux user profiles.
    Sandboxed browser packages may need additional native messaging support.
@@ -202,11 +221,11 @@ Open the extension popup, turn on **Automatic capture**, choose file
 extensions and excluded hostnames, then click **Save changes**. Allow the
 browser's download permission when prompted. Turning capture off and saving
 removes that permission. Exclusions cover subdomains, the file host and the
-referring site when supplied. They only apply to automatic capture.
+referring site when supplied. The floating button also checks these exclusions before forwarding a link.
 
 The extension skips private browsing, redirects reported by the browser,
 downloads started by other extensions and files that finish before they
-can be paused. When the service is running, it pauses a matching browser
+can be paused. When the service is running or auto-start is enabled, it pauses a matching browser
 transfer and cancels that copy only after LinuxIDM confirms a queue entry.
 If the handoff fails, it asks the browser to resume. A queue entry does
 not guarantee the server will accept the new request.
@@ -214,8 +233,13 @@ not guarantee the server will accept the new request.
 **Use direct file links.** LinuxIDM sends no browser cookies, authorization
 headers or form data. Exclude sites that require sign-in. A signed URL can
 itself grant access and is kept in the [local queue](#storage-and-library)
-until completion or cancellation. The extension stores only capture settings
-and a result message. **Find videos** uses `activeTab` and `scripting` to
+until completion or cancellation. The extension stores settings, including
+hostnames where you hid the button, and a result message. The button uses
+[static content scripts](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts)
+on top-level HTTP and HTTPS pages. Your browser controls site access and may
+ask for approval on install or update. The switches control the button.
+No video URL is sent to LinuxIDM until you choose an action.
+**Find videos** uses `activeTab` and `scripting` to
 scan the active page on request. The scan results stay in the popup until
 it closes. Checking quality sends the chosen link to the native host.
 Stream URLs are passed as arguments to ffprobe and FFmpeg and may be visible
@@ -223,7 +247,7 @@ to local users who can read process arguments.
 
 The host uses [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 and [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging).
-It accepts status, add, quality check and video requests from the registered extension IDs.
+It accepts status, add, quality check, video and audio requests from the registered extension IDs.
 It has no network listener. To remove it, remove the extension in the
 browser and run `python3 browser/install.py --uninstall --browser chrome`
 with the same browser selection you used for installation.
@@ -487,6 +511,11 @@ uncheckpointed bytes again. On restart, the saved layout stays fixed and
   temporary files. An abrupt shutdown may leave files to inspect manually.
 
 ## Verify
+
+With FFmpeg installed, run `cargo build --locked --manifest-path engine/Cargo.toml`
+and `python3 -B browser/test_video.py` from the repository root. This tests
+automatic startup, size estimates, stream resume across service restart and
+the saved audio and video tracks with an isolated temporary queue.
 
 Run `node --test browser/test.cjs` from the repository root for the extension
 tests. The engine test suite also exercises the native host with an isolated

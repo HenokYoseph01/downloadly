@@ -111,7 +111,7 @@ function showMenu(id, x, y, anchor) {
       notify(e)
     }
   })
-  if (!job.video_height && ['Paused', 'Failed'].includes(job.status) && !verifying.has(id))
+  if (job.video_height == null && ['Paused', 'Failed'].includes(job.status) && !verifying.has(id))
     option('Refresh download URL', 'retry', () => refreshLink(job))
   option('Properties', 'info', () => details(id))
   if (removable(job)) {
@@ -210,7 +210,7 @@ function editDownload(job) {
   modal('Edit download')
   paragraph(nameOf(job))
   const connections = editField('Connections', 'number', job.connections, 1, 16)
-  connections.disabled = !!job.video_height
+  connections.disabled = job.video_height != null
   const priority = editField(
     'Priority · higher numbers start first',
     'number',
@@ -219,7 +219,7 @@ function editDownload(job) {
     2147483647,
   )
   paragraph(
-    job.video_height
+    job.video_height != null
       ? 'FFmpeg manages stream connections.'
       : 'Changes apply on the next attempt. Existing partial files keep their original segment layout.',
   )
@@ -233,7 +233,7 @@ function editDownload(job) {
         priority: priority.valueAsNumber,
       })
   })
-  if (job.video_height) priority.focus()
+  if (job.video_height != null) priority.focus()
   else connections.focus()
 }
 function refreshLink(job) {
@@ -279,11 +279,29 @@ function isStream(value) {
   }
 }
 
+let originalName = ''
+$('#extract-audio').onchange = () => {
+  const file = $('#filename')
+  const audio = $('#extract-audio').checked
+  if (audio) originalName = file.value
+  const previous = file.value
+  file.value = audio ? previous.replace(/\.[^.]+$/, '') + '.mka' : originalName
+  if (previous === suggested) suggested = file.value
+  $('#connections').disabled = audio
+  $('#connections').parentElement.hidden = audio
+}
 let streamRevision = 0
 function updateStream() {
   streamRevision++
   const batch = !$('#urls').disabled
   const stream = !batch && isStream($('#url').value)
+  const audio = $('#extract-audio')
+  if (audio.checked) {
+    audio.checked = false
+    audio.onchange()
+  }
+  audio.parentElement.hidden =
+    batch || !/\.(mp4|m4v|mov|mkv|webm|ogv)$/i.test($('#url').value.split(/[?#]/)[0])
   const quality = $('#quality')
   $('#stream-note').hidden = !stream
   $('#connections').disabled = stream
@@ -294,7 +312,7 @@ function updateStream() {
   $('#submit').disabled = changing
   $('#submit').textContent = stream
     ? 'Check quality'
-    : online
+    : online || config.auto_start
       ? batch
         ? 'Start downloads'
         : 'Start download'
@@ -307,11 +325,27 @@ async function checkQuality(url) {
   submit.disabled = true
   submit.textContent = 'Checking…'
   try {
-    const heights = await invoke('video_qualities', { url })
+    const options = await invoke('video_qualities', { url })
     if (revision !== streamRevision || !add.open) return
-    quality.replaceChildren(...heights.map((h) => new Option(h + 'p', h)))
+    quality.replaceChildren(
+      ...options.map(
+        ({ height, bytes }) =>
+          new Option(
+            (height ? height + 'p' : 'Audio only') + (bytes ? ' · ≈' + format(bytes) : ''),
+            height,
+          ),
+      ),
+    )
+    quality.onchange = () => {
+      const file = $('#filename')
+      const previous = file.value
+      const extension = quality.value === '0' ? '.mka' : '.mkv'
+      file.value = previous.replace(/\.mk[av]$/i, '') + extension
+      if (previous === suggested) suggested = file.value
+    }
+    quality.onchange()
     quality.disabled = false
-    submit.textContent = online ? 'Start download' : 'Add to queue'
+    submit.textContent = online || config.auto_start ? 'Start download' : 'Add to queue'
     quality.focus()
   } catch (error) {
     if (revision !== streamRevision || !add.open) return
@@ -380,14 +414,14 @@ $('#form').onsubmit = (e) => {
       return notify('Check the direct link on line ' + (i + 1) + '.')
     }
   }
-  if (!batch && isStream(values[0])) {
+  if (!batch && (isStream(values[0]) || $('#extract-audio').checked)) {
     const [url, name] = entries[0]
     return manage({
       cmd: 'video',
       folder,
       url,
       name,
-      height: Number($('#quality').value),
+      height: $('#extract-audio').checked ? 0 : Number($('#quality').value),
       priority: Number($('#priority').value),
       rename: $('#rename').checked,
     })

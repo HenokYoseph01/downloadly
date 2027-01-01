@@ -206,11 +206,12 @@ impl DownloadManager {
         priority: i32,
         rename: bool,
     ) -> Result<i64> {
-        let url = crate::video::manifest_url(url)?;
-        if height == 0 || !name.to_ascii_lowercase().ends_with(".mkv") || name.len() <= 4 {
-            return Err(ManagerError::Invalid(
-                "Choose a resolution and a .mkv file name".into(),
-            ));
+        let url = crate::video::media_url(url, height == 0)?;
+        let extension = if height == 0 { ".mka" } else { ".mkv" };
+        if !name.to_ascii_lowercase().ends_with(extension) || name.len() <= 4 {
+            return Err(ManagerError::Invalid(format!(
+                "Choose a {extension} file name"
+            )));
         }
         self.store
             .enqueue_batch(
@@ -262,7 +263,14 @@ impl DownloadManager {
                     };
                     match claim.video_height {
                         Some(height) => {
-                            crate::video::download(&claim.url, &claim.output, height, report).await
+                            crate::video::download(
+                                &claim.url,
+                                &claim.output,
+                                height,
+                                &self.store.stream_cache(id),
+                                report,
+                            )
+                            .await
                         }
                         None => {
                             download(&claim.url, &claim.output, claim.connections, report).await
@@ -302,7 +310,7 @@ impl DownloadManager {
         if let Ok(total) = result {
             bytes = total;
             size = Some(total);
-        } else {
+        } else if claim.video_height.is_none() {
             let mut path = claim.output.as_os_str().to_owned();
             path.push(".part");
             if !Path::new(&path).exists() {

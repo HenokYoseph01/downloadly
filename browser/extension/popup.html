@@ -5,6 +5,8 @@
     <title>LinuxIDM</title>
     <link rel="stylesheet" href="popup.css" />
     <script defer src="popup.js"></script>
+    <script defer src="video-ui.js"></script>
+    <script defer src="overlay-settings.js"></script>
     <script defer src="videos.js"></script>
   </head>
   <body>
@@ -16,13 +18,20 @@
     <p id="help">Right-click a direct file link and choose <strong>Download with LinuxIDM</strong>.</p>
     <p id="last" hidden></p>
     <section id="videos">
+      <label class="toggle"
+        >Floating video button<input id="video-button" type="checkbox" role="switch" disabled
+      /></label>
+      <label class="toggle" id="overlay-setting" hidden
+        >Show on this site<input id="overlay" type="checkbox" role="switch"
+      /></label>
+      <small id="overlay-hint" role="status"></small>
       <div class="toggle"><strong>Videos on this tab</strong><button id="scan">Find videos</button></div>
       <p id="video-status" role="status">Play the video first to help LinuxIDM find it.</p>
       <div id="candidates"></div>
     </section>
     <form id="settings">
       <label class="toggle">Automatic capture<input id="enabled" type="checkbox" role="switch" /></label>
-      <p>Send matching downloads to the running service. Keep signed-in sites in the browser.</p>
+      <p>Send matching downloads to LinuxIDM. Keep signed-in sites in the browser.</p>
       <label
         >File extensions<input id="types" type="text" placeholder="zip, iso, tar.gz" required
       /></label>

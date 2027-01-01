@@ -3,28 +3,32 @@ const api = globalThis.browser ?? chrome
 const $ = (selector) => document.querySelector(selector)
 const permission = { permissions: ['downloads'] }
 let serviceOnline
+let autoStart = false
 
 function showService(online) {
   serviceOnline = online
-  $('#status').textContent = online ? 'Service running' : 'Service stopped'
+  $('#status').textContent = online ? 'Service running' : autoStart ? 'Auto-start on' : 'Service stopped'
   $('#status').classList.toggle('online', online)
   $('#help').textContent = online
     ? 'Right-click a direct file link and choose Download with LinuxIDM.'
-    : 'Downloads will wait in the queue. Open the LinuxIDM desktop app and click Start service to run them.'
-  $('#help').classList.toggle('waiting', !online)
+    : autoStart
+      ? 'Downloading starts the service and runs queued jobs. Paused downloads stay paused.'
+      : 'Downloads will wait in the queue. Open the LinuxIDM desktop app and click Start service to run them.'
+  $('#help').classList.toggle('waiting', !online && !autoStart)
   for (const button of document.querySelectorAll('#candidates .submit-video')) {
     button.textContent = videoActionLabel()
   }
 }
 
 function videoActionLabel() {
-  return serviceOnline === false ? 'Add to queue' : 'Download'
+  return serviceOnline === false && !autoStart ? 'Add to queue' : 'Download'
 }
 
 async function status() {
   try {
     const result = await api.runtime.sendNativeMessage('org.linuxidm.browser', { cmd: 'status' })
     if (!result.ok) throw Error()
+    autoStart = !!result.autoStart
     showService(result.online)
   } catch {
     $('#status').textContent = 'Host unavailable'

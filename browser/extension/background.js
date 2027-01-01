@@ -1,4 +1,6 @@
 'use strict'
+// Chromium uses a service worker. Firefox loads both scripts from the manifest.
+if (typeof importScripts === 'function') importScripts('overlay-settings.js')
 const api = globalThis.browser ?? chrome
 const host = 'org.linuxidm.browser'
 const menu = 'linuxidm-download'
@@ -11,6 +13,11 @@ api.runtime.onInstalled.addListener(async () => {
     contexts: ['link', 'image', 'audio', 'video'],
     targetUrlPatterns: ['http://*/*', 'https://*/*'],
   })
+  // Remove registrations made by the previous per-site opt-in version.
+  const old = (await api.scripting.getRegisteredContentScripts())
+    .filter(({ id }) => /^linuxidm-https?-/.test(id))
+    .map(({ id }) => id)
+  if (old.length) await api.scripting.unregisterContentScripts({ ids: old })
 })
 
 async function report(text, success) {
@@ -92,9 +99,9 @@ async function capture(item) {
   if (!matches(item, settings)) return
   const downloads = api.downloads
   try {
-    // Never pause a transfer when the service is already offline.
+    // Keep the browser in charge when manual queueing is selected.
     const status = await api.runtime.sendNativeMessage(host, { cmd: 'status' })
-    if (!status?.ok || !status.online) return
+    if (!status?.ok || (!status.online && !status.autoStart)) return
     await downloads.pause(item.id)
   } catch {
     // No host, already finished, or not pausable. Leave the browser in charge.
@@ -126,4 +133,38 @@ listen()
 api.permissions.onAdded.addListener(listen)
 api.permissions.onRemoved.addListener(({ permissions }) => {
   if (permissions?.includes('downloads')) api.downloads?.onCreated.removeListener(capture)
+})
+
+// Content scripts have no native messaging access. Relay only explicit media
+// actions from a top-level page with the button enabled in a normal browsing session.
+api.runtime.onMessage.addListener((message, sender, respond) => {
+  const request = message?.linuxidm
+  const page = direct(sender.url)
+  const url = direct(request?.url)
+  if (
+    !request ||
+    sender.id !== api.runtime.id ||
+    !sender.tab ||
+    sender.tab.incognito ||
+    sender.frameId !== 0 ||
+    !page ||
+    !url ||
+    !['probe', 'add', 'video', 'audio'].includes(request.cmd)
+  )
+    return false
+  const forward = async () => {
+    const { enabled, excluded } = await overlaySettings(page.hostname, url.hostname)
+    if (!enabled)
+      return {
+        ok: false,
+        error: excluded ? 'Site excluded in LinuxIDM settings.' : 'The video button is disabled.',
+      }
+    const data = { cmd: request.cmd, url: url.href }
+    if (request.cmd === 'video') data.height = request.height
+    return api.runtime.sendNativeMessage(host, data)
+  }
+  forward().then(respond, () =>
+    respond({ ok: false, error: 'Check the LinuxIDM browser host installation.' }),
+  )
+  return true
 })

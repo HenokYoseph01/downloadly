@@ -1,5 +1,8 @@
 //! User-selected, on-demand HLS and DASH. Ordinary files use the HTTP engine.
+mod cache;
+mod segments;
 use crate::interrupt;
+pub(crate) use cache::clear;
 use reqwest::Url;
 use serde::Deserialize;
 use std::fs;
@@ -18,7 +21,21 @@ const UNSUPPORTED: &str = "Choose an unprotected, on-demand HLS or DASH stream."
 const INCOMPLETE: &str = "Video incomplete. Check the stream link and retry.";
 const MAX_METADATA: usize = 2 * 1024 * 1024;
 
-pub(crate) fn manifest_url(raw: &str) -> io::Result<Url> {
+fn direct_format(url: &Url) -> Option<&'static str> {
+    let path = url.path().to_ascii_lowercase();
+    match path.rsplit_once('.')?.1 {
+        "mp4" | "mov" | "m4v" => Some("mov"),
+        "webm" | "mkv" => Some("matroska"),
+        "ogv" => Some("ogg"),
+        _ => None,
+    }
+}
+
+fn manifest_url(raw: &str) -> io::Result<Url> {
+    media_url(raw, false)
+}
+
+pub(crate) fn media_url(raw: &str, audio: bool) -> io::Result<Url> {
     let invalid =
         || io::Error::other("Enter an HTTP or HTTPS .m3u8 or .mpd link without credentials.");
     let mut url = Url::parse(raw).map_err(|_| invalid())?;
@@ -28,7 +45,9 @@ pub(crate) fn manifest_url(raw: &str) -> io::Result<Url> {
         || !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
-        || !(path.ends_with(".m3u8") || path.ends_with(".mpd"))
+        || !(path.ends_with(".m3u8")
+            || path.ends_with(".mpd")
+            || audio && direct_format(&url).is_some())
     {
         return Err(invalid());
     }
@@ -58,13 +77,14 @@ fn check_manifest(text: &str, dash: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn preflight(url: &Url) -> io::Result<()> {
+async fn preflight(url: &Url) -> io::Result<(Url, String)> {
     let failed = |_: reqwest::Error| io::Error::other(UNAVAILABLE);
     let mut response = reqwest::get(url.clone())
         .await
         .map_err(failed)?
         .error_for_status()
         .map_err(failed)?;
+    let target = response.url().clone();
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if bytes.len() + chunk.len() > MAX_METADATA {
@@ -72,10 +92,9 @@ async fn preflight(url: &Url) -> io::Result<()> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    check_manifest(
-        std::str::from_utf8(&bytes).map_err(|_| io::Error::other(UNSUPPORTED))?,
-        url.path().to_ascii_lowercase().ends_with(".mpd"),
-    )
+    let text = String::from_utf8(bytes).map_err(|_| io::Error::other(UNSUPPORTED))?;
+    check_manifest(&text, url.path().to_ascii_lowercase().ends_with(".mpd"))?;
+    Ok((target, text))
 }
 
 fn tool(name: &str) -> Command {
@@ -113,6 +132,9 @@ struct Stream {
     index: u32,
     codec_type: String,
     height: Option<u32>,
+    bit_rate: Option<String>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
 }
 #[derive(Deserialize)]
 struct Program {
@@ -180,7 +202,7 @@ impl Media {
 async fn probe(mut command: Command) -> io::Result<Media> {
     command.args([
         "-show_entries",
-        "format=duration:stream=index,height,codec_type:program=program_id",
+        "format=duration:stream=index,height,codec_type,bit_rate:stream_tags=variant_bitrate:program=program_id",
         "-of",
         "json",
     ]);
@@ -215,9 +237,63 @@ async fn inspect(url: &Url) -> io::Result<Media> {
     .map_err(|_| io::Error::other("Stream check timed out."))?
 }
 
-/// The UI stores only a resolution. Re-resolve track indices when the job starts.
-pub async fn qualities(raw: &str) -> io::Result<Vec<u32>> {
-    inspect(&manifest_url(raw)?).await?.heights()
+#[derive(serde::Serialize)]
+pub struct Quality {
+    /// Zero is the audio-only option.
+    pub height: u32,
+    pub bytes: Option<u64>,
+}
+
+impl Stream {
+    fn rate(&self, variant: bool) -> Option<u64> {
+        let tag = if variant {
+            self.tags.get("variant_bitrate")
+        } else {
+            None
+        };
+        tag.or(self.bit_rate.as_ref())
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+    }
+}
+impl Media {
+    fn options(&self, dash: bool) -> io::Result<Vec<Quality>> {
+        let duration = self.duration()?;
+        let estimate =
+            |rate: Option<u64>| rate.map(|bps| (bps as f64 * duration / 8.).round() as u64);
+        let get = |idx| self.streams.iter().find(|s| s.index == idx);
+        let mut choices = Vec::new();
+        for height in self.heights()? {
+            let (v, a) = self.tracks(height)?;
+            let video = get(v).unwrap();
+            // HLS variant bandwidth already includes the associated audio.
+            let rate = if !dash && video.tags.contains_key("variant_bitrate") {
+                video.rate(true)
+            } else {
+                video.rate(true).and_then(|r| match a {
+                    Some(i) => r.checked_add(get(i)?.rate(dash)?),
+                    None => Some(r),
+                })
+            };
+            choices.push(Quality {
+                height,
+                bytes: estimate(rate),
+            });
+        }
+        if let Some(audio) = self.streams.iter().find(|s| s.codec_type == "audio") {
+            choices.push(Quality {
+                height: 0,
+                bytes: estimate(audio.rate(dash)),
+            });
+        }
+        Ok(choices)
+    }
+}
+pub async fn qualities(raw: &str) -> io::Result<Vec<Quality>> {
+    let url = manifest_url(raw)?;
+    inspect(&url)
+        .await?
+        .options(url.path().to_ascii_lowercase().ends_with(".mpd"))
 }
 
 // A private sibling keeps FFmpeg from overwriting a user's file and lets
@@ -244,21 +320,98 @@ pub(crate) async fn download(
     raw: &str,
     output: &Path,
     height: u32,
+    cache: &Path,
     mut progress: impl FnMut(u64, Option<u64>, u64, bool),
 ) -> io::Result<u64> {
-    let url = manifest_url(raw)?;
-    progress(0, None, 0, false);
-    let media = interrupt::wait(inspect(&url)).await??;
-    let (video, audio) = media.tracks(height)?;
+    let url = media_url(raw, height == 0)?;
+    let direct = direct_format(&url);
+    let plan = if direct.is_some() {
+        None
+    } else {
+        interrupt::wait(timeout(
+            Duration::from_secs(30),
+            segments::plan(&url, height),
+        ))
+        .await?
+        .map_err(|_| io::Error::other(UNAVAILABLE))??
+    };
     let scratch = Scratch::new(output)?;
     let path = scratch.0.join("video.mkv");
     let mut cmd = tool("ffmpeg");
     cmd.args(["-nostdin", "-n", "-xerror"]);
-    remote(&mut cmd, &url);
-    cmd.arg("-map").arg(format!("0:{video}"));
-    if let Some(index) = audio {
-        cmd.arg("-map").arg(format!("0:{index}"));
-    }
+    let (expected, needs_audio) = if let Some(format) = direct {
+        // Direct files can interleave audio and video. Acquire the original
+        // with the regular range/ETag engine, then copy just the audio track.
+        if !cache.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(cache)?;
+        }
+        if !cache.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("Invalid audio workspace"));
+        }
+        let input = cache.join("source");
+        if !input.try_exists()? {
+            crate::download(url.as_str(), &input, 1, |bytes, size, offset, _| {
+                progress(bytes, size, offset, false)
+            })
+            .await?;
+        }
+        if !input.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("Invalid media source"));
+        }
+        cmd.args(["-protocol_whitelist", "file", "-f", format, "-i"])
+            .arg(input)
+            .args(["-map", "0:a:0"]);
+        (0., true)
+    } else if let Some(plan) = plan {
+        cache::fetch(&plan, cache, &mut progress).await?;
+        for (index, track) in plan.tracks.iter().enumerate() {
+            cmd.args(["-protocol_whitelist", "file", "-f", track.format, "-i"])
+                .arg(cache.join(index.to_string()));
+        }
+        if height > 0 {
+            cmd.args(["-map", "0:v:0"]);
+        }
+        let separate = plan.tracks.len() == 2;
+        cmd.args([
+            "-map",
+            if separate {
+                "1:a:0"
+            } else if height == 0 {
+                "0:a:0"
+            } else {
+                "0:a:0?"
+            },
+        ]);
+        (plan.tracks[0].duration, separate || height == 0)
+    } else {
+        if cache.try_exists()? {
+            return Err(io::Error::other(
+                "Stream layout changed. Restart the download.",
+            ));
+        }
+        progress(0, None, 0, false);
+        let media = interrupt::wait(inspect(&url)).await??;
+        remote(&mut cmd, &url);
+        let audio = if height == 0 {
+            media
+                .streams
+                .iter()
+                .find(|s| s.codec_type == "audio")
+                .map(|s| s.index)
+        } else {
+            let (video, audio) = media.tracks(height)?;
+            cmd.arg("-map").arg(format!("0:{video}"));
+            audio
+        };
+        if let Some(index) = audio {
+            cmd.arg("-map").arg(format!("0:{index}"));
+        } else if height == 0 {
+            return Err(io::Error::other("No audio track found"));
+        }
+        (media.duration()?, audio.is_some())
+    };
+    let cached = cache.exists();
+    interrupt::check()?;
     cmd.args(["-map_metadata", "-1", "-c", "copy", "-f", "matroska"])
         .arg(&path);
     let mut child = cmd
@@ -273,8 +426,10 @@ pub(crate) async fn download(
             }
             break;
         }
-        if let Ok(meta) = path.metadata() {
-            progress(meta.len(), None, 0, false);
+        if !cached {
+            if let Ok(meta) = path.metadata() {
+                progress(meta.len(), None, 0, false);
+            }
         }
         sleep(Duration::from_millis(150)).await;
     }
@@ -286,8 +441,11 @@ pub(crate) async fn download(
     let saved = interrupt::wait(timeout(Duration::from_secs(15), probe(verify)))
         .await?
         .map_err(|_| io::Error::other(INCOMPLETE))??;
-    let expected = media.duration()?;
-    if saved.tracks(height)?.1.is_some() != audio.is_some()
+    if height > 0 {
+        saved.tracks(height)?;
+    }
+    if (needs_audio && !saved.streams.iter().any(|s| s.codec_type == "audio"))
+        || (height == 0 && saved.streams.iter().any(|s| s.codec_type == "video"))
         || saved.duration()? + (expected * 0.05).min(1.0) < expected
     {
         return Err(io::Error::other(INCOMPLETE));

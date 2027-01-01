@@ -68,6 +68,8 @@ pub enum Reply {
         supports_preferences: bool,
         #[serde(default)]
         supports_video: bool,
+        #[serde(default)]
+        supports_stream_resume: bool,
     },
     Added {
         id: i64,
@@ -247,6 +249,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             jobs: manager.job_limit(),
             supports_preferences: true,
             supports_video: true,
+            supports_stream_resume: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -315,7 +318,7 @@ pub async fn video_ready(dir: &Path) -> Result<bool> {
     match call(dir, &Request::Status).await? {
         None => Ok(false),
         Some(Reply::Status {
-            supports_video: true,
+            supports_stream_resume: true,
             ..
         }) => Ok(true),
         _ => Err(invalid(
@@ -368,7 +371,37 @@ async fn call_peer(dir: &Path, request: &Request, expected: Option<u32>) -> Resu
         .map_err(|_| io::Error::new(ErrorKind::TimedOut, "daemon request timed out"))?
 }
 
+/// Called only after a new job is durable. Never replay a submission on failure.
+pub async fn ensure_running(dir: &Path, limit: usize) -> Result<()> {
+    if matches!(
+        call(dir, &Request::Status).await?,
+        Some(Reply::Status { .. })
+    ) {
+        return Ok(());
+    }
+    if let Err(error) = launch(dir, limit).await {
+        // Concurrent browser hosts can both see the service offline.
+        for _ in 0..10 {
+            if matches!(
+                call(dir, &Request::Status).await?,
+                Some(Reply::Status { .. })
+            ) {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub async fn start(dir: &Path, limit: usize) -> Result<()> {
+    let (pid, jobs) = launch(dir, limit).await?;
+    println!("Daemon started (PID {pid}, up to {jobs} active jobs)");
+    Ok(())
+}
+
+async fn launch(dir: &Path, limit: usize) -> Result<(u32, usize)> {
     if call(dir, &Request::Status).await?.is_some() {
         return Err(invalid("daemon already running"));
     }
@@ -386,8 +419,7 @@ pub async fn start(dir: &Path, limit: usize) -> Result<()> {
         }
         if let Some(Reply::Status { pid, jobs, .. }) = call(dir, &Request::Status).await? {
             if pid == child.id() {
-                println!("Daemon started (PID {pid}, up to {jobs} active jobs)");
-                return Ok(());
+                return Ok((pid, jobs));
             }
             return Err(invalid("another daemon already running"));
         }
@@ -434,7 +466,7 @@ async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
         Some(Reply::Status {
             pid: actual,
             jobs,
-            supports_video: false,
+            supports_stream_resume: false,
             ..
         }) if actual == pid => Some(jobs),
         _ => None,

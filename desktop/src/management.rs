@@ -113,7 +113,12 @@ fn file_command(operation: &str, path: &Path) -> Result<()> {
 
 fn perform(dir: &Path, request: Management) -> Result<String> {
     let manager = DownloadManager::open(dir)?;
-    Ok(match request {
+    let new_download = matches!(
+        request,
+        Management::Import { .. } | Management::Video { .. }
+    );
+    let start = new_download && manager.preferences()?.auto_start;
+    let mut result = match request {
         Management::Bulk { ids, action } => {
             let changed = manager.manage(&ids, action)?;
             let verb = match action {
@@ -149,7 +154,11 @@ fn perform(dir: &Path, request: Management) -> Result<String> {
         } => {
             tauri::async_runtime::block_on(linuxidm::daemon::video_ready(dir))?;
             let id = manager.enqueue_video(&folder, &url, &name, height, priority, rename)?;
-            format!("Video #{id} added · {height}p")
+            if height == 0 {
+                format!("Audio #{id} added")
+            } else {
+                format!("Video #{id} added · {height}p")
+            }
         }
         Management::Import {
             folder,
@@ -180,11 +189,23 @@ fn perform(dir: &Path, request: Management) -> Result<String> {
             manager.manage(&[id], BulkAction::Remove)?;
             "Moved to Trash".into()
         }
-    })
+    };
+    if start
+        && tauri::async_runtime::block_on(linuxidm::daemon::ensure_running(
+            dir,
+            manager.job_limit(),
+        ))
+        .is_err()
+    {
+        result.push_str(". Service unavailable. Use Start service to run the queue.");
+    }
+    Ok(result)
 }
 
 #[tauri::command]
-pub async fn video_qualities(url: String) -> std::result::Result<Vec<u32>, String> {
+pub async fn video_qualities(
+    url: String,
+) -> std::result::Result<Vec<linuxidm::video::Quality>, String> {
     linuxidm::video::qualities(&url)
         .await
         .map_err(|e| e.to_string())

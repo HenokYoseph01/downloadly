@@ -22,6 +22,9 @@ enum Message {
     Probe {
         url: String,
     },
+    Audio {
+        url: String,
+    },
     Video {
         url: String,
         height: u32,
@@ -112,15 +115,25 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
                     .map_err(|_| unavailable)?,
                 Some(Reply::Status { .. })
             );
-            return Ok(json!({"ok": true, "online": online}));
+            let auto_start = DownloadManager::open(dir)
+                .and_then(|db| db.preferences())
+                .map_err(|_| unavailable)?
+                .auto_start;
+            return Ok(json!({"ok": true, "online": online,"autoStart":auto_start}));
         }
         Message::Add { url, automatic } => (url, automatic, None),
         Message::Probe { url } => {
             let (url, _) = link(&url)?;
             return Ok(match linuxidm::video::qualities(url.as_str()).await {
-                Ok(heights) => json!({"ok":true,"heights":heights}),
+                Ok(options) => {
+                    json!({"ok":true,"options":options,"heights":options.iter().filter(|q|q.height>0).map(|q|q.height).collect::<Vec<_>>()})
+                }
                 Err(error) => json!({"ok":false,"error":error.to_string()}),
             });
+        }
+        Message::Audio { url } => (url, false, Some(0)),
+        Message::Video { url: _, height: 0 } => {
+            return Err("Select a video resolution.");
         }
         Message::Video { url, height } => (url, false, Some(height)),
     };
@@ -130,7 +143,11 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("video");
-        name = format!("{stem}-{height}p.mkv");
+        name = if height == 0 {
+            format!("{stem}.mka")
+        } else {
+            format!("{stem}-{height}p.mkv")
+        };
     }
     let manager = DownloadManager::open(dir).map_err(|_| "Cannot open the LinuxIDM queue.")?;
     let prefs = manager
@@ -160,6 +177,8 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
             .map_err(
                 |_| "Cannot queue video. Check the link, resolution and file name in LinuxIDM.",
             )?;
+        let online =
+            online || (prefs.auto_start && daemon::ensure_running(dir, prefs.jobs).await.is_ok());
         return Ok(json!({"ok":true,"id":id,"online":online}));
     }
     let request = Request::Add {
@@ -173,12 +192,25 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
     let failed = "Could not add file. Check for a duplicate in LinuxIDM.";
     let (reply, online) = match daemon::call(dir, &request).await.map_err(|_| failed)? {
         Some(reply) => (reply, true),
-        None if automatic => return Err("Service stopped. Kept in browser."),
+        None if automatic => {
+            if !prefs.auto_start || daemon::ensure_running(dir, prefs.jobs).await.is_err() {
+                return Err("Service stopped. Kept in browser.");
+            }
+            (
+                daemon::call(dir, &request)
+                    .await
+                    .map_err(|_| failed)?
+                    .ok_or(failed)?,
+                true,
+            )
+        }
         None => (request.execute(&manager).map_err(|_| failed)?, false),
     };
     let Reply::Added { id } = reply else {
         return Err(unavailable);
     };
+    let online =
+        online || (prefs.auto_start && daemon::ensure_running(dir, prefs.jobs).await.is_ok());
     Ok(json!({"ok":true,"id":id,"online":online}))
 }
 
@@ -196,6 +228,21 @@ async fn run() -> Result<Value> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    // The detached worker inherits no native messaging pipes. This mode can
+    // only be selected by process arguments, never by a browser message.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [cmd, flag, count] = args.as_slice() {
+        if cmd == "daemon" && flag == "--jobs" {
+            let limit = count
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| io::Error::other("Invalid job limit"))?;
+            linuxidm::install_interrupt_handler()?;
+            return daemon::run(&daemon::state_dir().map_err(io::Error::other)?, limit)
+                .await
+                .map_err(io::Error::other);
+        }
+    }
     let reply = run()
         .await
         .unwrap_or_else(|error| json!({"ok":false,"error":error}));

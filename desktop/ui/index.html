@@ -182,12 +182,15 @@
             </select></label
           >
         </div>
+        <label class="rename-option" hidden
+          ><input type="checkbox" id="extract-audio" />Save audio only (MKA) from the full video</label
+        >
         <label class="rename-option"
           ><input type="checkbox" id="rename" />Rename duplicates automatically</label
         >
         <p id="stream-note" hidden>
-          FFmpeg saves on-demand streams as MKV. Resuming starts over. The speed limit applies only to
-          direct files.
+          Choose MKV video or audio only (MKA). Sizes are estimates. Standard segmented streams resume
+          from the last saved segment. Other layouts start over.
         </p>
         <p id="notice"></p>
         <footer>
@@ -227,6 +230,13 @@
             ><input id="speed-limit" type="number" min="0" max="4294967295" required /> KB/s</span
           >
         </label>
+        <label class="toggle"
+          ><span
+            >Start service on download<small
+              >New desktop and browser downloads start the queue. Paused jobs stay paused.</small
+            ></span
+          ><input id="auto-start" type="checkbox" role="switch"
+        /></label>
         <h2>Desktop</h2>
         <label class="toggle"
           ><span>Download notifications<small>When a download completes or fails</small></span

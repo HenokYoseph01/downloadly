@@ -34,15 +34,16 @@ def generate(folder):
         "-master_pl_name", "hls.m3u8", "-f", "hls", "variant%v.m3u8",
     )
     (folder / "index.html").write_text("""<!doctype html>
-<title>LinuxIDM video test</title>
+<meta charset="utf-8"><title>LinuxIDM video test</title>
 <link rel="icon" href="data:,">
 <style>body{font:16px/1.6 system-ui;margin:4em auto;max-width:640px}video{width:100%}</style>
 <h1>LinuxIDM video test</h1>
 <video muted controls loop src="pattern.mp4"></video>
-<p>Open LinuxIDM. If the service is stopped, click <b>Start service</b>.
-This starts all queued downloads.</p>
-<p>In the browser extension, click <b>Find videos</b>. For HLS or DASH, click
-<b>Check quality</b>, select 360p or 180p, then click <b>Download</b>.</p>
+<p>Hover over the test pattern and choose <b>Download video</b>.
+The floating button is on by default.</p>
+<p>For HLS or DASH, click <b>Check quality</b>. Choose 360p, 180p or audio only,
+then click <b>Download</b>. The audio track is silent.</p>
+<p>Downloading starts all queued jobs by default. You can turn this off in preferences.</p>
 <p>For desktop testing, right-click to copy a link.</p>
 <a href="hls.m3u8">HLS stream</a> · <a href="dash.mpd">DASH stream</a> ·
 <a href="pattern.mp4">Direct MP4</a>

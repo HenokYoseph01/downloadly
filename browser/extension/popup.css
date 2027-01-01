@@ -186,4 +186,17 @@ article div {
 }
 article div > * {
   flex: 1;
+  min-width: 0;
+}
+article div button {
+  flex: 0 0 auto;
+}
+#overlay-setting[hidden] {
+  display: none;
+}
+#overlay-setting {
+  font-size: 13px;
+}
+#overlay-hint:empty {
+  display: none;
 }
