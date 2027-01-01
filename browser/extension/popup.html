@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>LinuxIDM</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script defer src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icon.png" width="28" height="28" alt="" />
+      <h1>LinuxIDM</h1>
+      <span id="status">Connecting…</span>
+    </header>
+    <p id="help">Right-click a direct file link and choose <strong>Download with LinuxIDM</strong>.</p>
+    <p id="last" hidden></p>
+    <form id="settings">
+      <label class="toggle">Automatic capture<input id="enabled" type="checkbox" role="switch" /></label>
+      <p>Send matching downloads to the running service. Keep signed-in sites in the browser.</p>
+      <label
+        >File extensions<input id="types" type="text" placeholder="zip, iso, tar.gz" required
+      /></label>
+      <label
+        >Excluded sites<input id="excluded" type="text" placeholder="example.com, files.example.org"
+      /></label>
+      <small>Separate entries with commas. Subdomains are included.</small>
+      <footer><span role="status" id="message"></span><button disabled>Save changes</button></footer>
+    </form>
+  </body>
+</html>

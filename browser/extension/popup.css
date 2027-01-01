@@ -1,0 +1,137 @@
+:root {
+  color-scheme: light dark;
+  --bg: #171a1e;
+  --fg: #f2f4f7;
+  --muted: #b2bac6;
+  --line: #363d45;
+  --field: #101215;
+  --mint: #5de4b7;
+  --ink: #101820;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #fff;
+    --fg: #18222e;
+    --muted: #536171;
+    --line: #dfe4ea;
+    --field: #f4f6f8;
+    --mint: #067356;
+    --ink: #fff;
+  }
+}
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font:
+    13px/1.5 system-ui,
+    sans-serif;
+  padding: 18px;
+  width: 310px;
+  margin: 0;
+}
+header,
+.toggle,
+footer {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+h1 {
+  font-size: 18px;
+  margin: 0;
+  letter-spacing: -0.6px;
+}
+#status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+#status.online,
+#message {
+  color: var(--mint);
+}
+p,
+small {
+  color: var(--muted);
+  margin: 6px 0 0;
+}
+#help {
+  margin: 14px 0;
+}
+#last {
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: var(--field);
+  color: var(--fg);
+}
+form {
+  border-top: 1px solid var(--line);
+  margin-top: 15px;
+}
+label {
+  display: block;
+  font-weight: 600;
+  margin-top: 14px;
+}
+.toggle {
+  cursor: pointer;
+  justify-content: space-between;
+  font-size: 14px;
+}
+input[type='checkbox'] {
+  width: 33px;
+  height: 19px;
+  appearance: none;
+  border-radius: 20px;
+  padding: 3px;
+  margin: 0;
+  background: #697686;
+  cursor: pointer;
+}
+input[type='checkbox']::before {
+  content: '';
+  display: block;
+  border-radius: 50%;
+  background: #fff;
+  height: 13px;
+  width: 13px;
+}
+input:checked {
+  background: var(--mint);
+}
+input:checked::before {
+  transform: translateX(14px);
+  background: var(--ink);
+}
+input[type='text'] {
+  background: var(--field);
+  color: inherit;
+  border: 1px solid var(--line);
+  padding: 9px 10px;
+  border-radius: 7px;
+  width: 100%;
+  margin-top: 6px;
+  box-sizing: border-box;
+}
+small {
+  display: block;
+  font-size: 11px;
+}
+footer {
+  margin-top: 17px;
+  justify-content: space-between;
+}
+button {
+  cursor: pointer;
+  background: var(--mint);
+  color: var(--ink);
+  border: 0;
+  border-radius: 7px;
+  padding: 10px 13px;
+  white-space: nowrap;
+  font-weight: 650;
+}
+:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}

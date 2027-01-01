@@ -1,0 +1,171 @@
+//! One sendNativeMessage call per process. Stdout is exclusively framed JSON.
+use linuxidm::DownloadManager;
+use linuxidm::daemon::{self, Reply, Request};
+use percent_encoding::percent_decode_str;
+use reqwest::Url;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CHROMIUM: &str = "chrome-extension://njkgfhdgjgdkacnhmlpiookockbjnlia/";
+const FIREFOX: &str = "linuxidm@linuxidm.local";
+const MAX_FRAME: usize = 64 * 1024;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
+enum Message {
+    Status {},
+    Add {
+        url: String,
+        #[serde(default)]
+        automatic: bool,
+    },
+}
+
+fn read_message(mut reader: impl Read) -> Result<Message> {
+    let mut header = [0; 4];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| "Missing header")?;
+    let len = u32::from_ne_bytes(header) as usize;
+    if !(1..=MAX_FRAME).contains(&len) {
+        return Err("Invalid message length");
+    }
+    let mut body = vec![0; len];
+    reader
+        .read_exact(&mut body)
+        .map_err(|_| "Incomplete message")?;
+    serde_json::from_slice(&body).map_err(|_| "Invalid browser request")
+}
+
+fn link(raw: &str) -> Result<(Url, String)> {
+    let invalid = "Choose a direct HTTP or HTTPS link without embedded credentials.";
+    if raw.len() > 16384 || raw.chars().any(char::is_control) {
+        return Err(invalid);
+    }
+    let mut url = Url::parse(raw).map_err(|_| invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid);
+    }
+    url.set_fragment(None);
+    let segment = url.path().rsplit('/').next().unwrap_or_default();
+    let decoded = percent_decode_str(segment).decode_utf8_lossy();
+    let name = decoded.trim();
+    // Never accept a path, hidden file, partial metadata or a disguised suffix.
+    if name.starts_with('.')
+        || name.len() > 220
+        || name.ends_with(".part")
+        || name.ends_with(".part.json")
+        || name.contains(['/', '\\'])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err("Unsafe file name. Choose a name in the desktop app.");
+    }
+    let file = if name.is_empty() { "download" } else { name }.to_owned();
+    Ok((url, file))
+}
+
+fn downloads() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let fallback = home.join("Downloads");
+    if let Ok(out) = Command::new("xdg-user-dir").arg("DOWNLOAD").output() {
+        let mut bytes = out.stdout;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        // xdg-user-dir prints HOME when no Downloads entry is configured.
+        if out.status.success()
+            && path.is_absolute()
+            && path.is_dir()
+            && (path != home || !fallback.is_dir())
+        {
+            return Some(path);
+        }
+    }
+    Some(fallback)
+}
+
+async fn handle(dir: &Path, message: Message) -> Result<Value> {
+    let unavailable = "Could not reach LinuxIDM. Check the desktop queue.";
+    let Message::Add { url, automatic } = message else {
+        let online = matches!(
+            daemon::call(dir, &Request::Status)
+                .await
+                .map_err(|_| unavailable)?,
+            Some(Reply::Status { .. })
+        );
+        return Ok(json!({"ok": true, "online": online}));
+    };
+    let (url, name) = link(&url)?;
+    let manager = DownloadManager::open(dir).map_err(|_| "Cannot open the LinuxIDM queue.")?;
+    let prefs = manager
+        .preferences()
+        .map_err(|_| "Cannot read download preferences.")?;
+    let folder = prefs
+        .directory
+        .or_else(downloads)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or("Choose an existing download folder in LinuxIDM preferences.")?;
+    let output = folder.join(&name);
+    for suffix in ["", ".part", ".part.json"] {
+        if folder
+            .join(format!("{name}{suffix}"))
+            .symlink_metadata()
+            .is_ok()
+        {
+            return Err("File already exists. Choose another name in LinuxIDM.");
+        }
+    }
+    let request = Request::Add {
+        url: url.into(),
+        output,
+        connections: prefs.connections,
+        priority: 0,
+    };
+    // Never replay an ambiguous response. Only an explicitly offline queue
+    // accepts a manual submission locally. Automatic capture must fall back.
+    let failed = "Could not add file. Check for a duplicate in LinuxIDM.";
+    let (reply, online) = match daemon::call(dir, &request).await.map_err(|_| failed)? {
+        Some(reply) => (reply, true),
+        None if automatic => return Err("Service stopped. Kept in browser."),
+        None => (request.execute(&manager).map_err(|_| failed)?, false),
+    };
+    let Reply::Added { id } = reply else {
+        return Err(unavailable);
+    };
+    Ok(json!({"ok":true,"id":id,"online":online}))
+}
+
+async fn run() -> Result<Value> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().ok_or("Unknown browser")?;
+    let firefox = Path::new(&first).is_absolute() && args.next().is_some_and(|id| id == FIREFOX);
+    if first != CHROMIUM && !firefox {
+        return Err("Unknown extension");
+    }
+    let message = read_message(io::stdin().lock())?;
+    let dir = daemon::state_dir().map_err(|_| "Missing LinuxIDM state directory.")?;
+    handle(&dir, message).await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> io::Result<()> {
+    let reply = run()
+        .await
+        .unwrap_or_else(|error| json!({"ok":false,"error":error}));
+    let body = serde_json::to_vec(&reply)?;
+    let mut out = io::stdout().lock();
+    out.write_all(&(body.len() as u32).to_ne_bytes())?;
+    out.write_all(&body)?;
+    out.flush()
+}

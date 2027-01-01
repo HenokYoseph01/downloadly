@@ -1,0 +1,122 @@
+use linuxidm::{DownloadManager, Preferences, Status};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const CHROME: &str = "chrome-extension://njkgfhdgjgdkacnhmlpiookockbjnlia/";
+const FIREFOX: &str = "linuxidm@linuxidm.local";
+
+struct Profile(PathBuf);
+impl Profile {
+    fn new(test: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("linuxidm-browser-{}-{test}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let profile = Self(path);
+        let prefs = Preferences {
+            directory: Some(profile.0.clone()),
+            connections: 4,
+            ..Default::default()
+        };
+        profile.db().save_preferences(&prefs).unwrap();
+        profile
+    }
+
+    fn db(&self) -> DownloadManager {
+        DownloadManager::open(&self.0.join("linuxidm")).unwrap()
+    }
+
+    fn frame(&self, args: &[&str], len: u32, body: &[u8]) -> Value {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_linuxidm-browser"))
+            .env("XDG_STATE_HOME", &self.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = process.stdin.take().unwrap();
+        input.write_all(&len.to_ne_bytes()).unwrap();
+        input.write_all(body).unwrap();
+        drop(input);
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.len(),
+            4 + u32::from_ne_bytes(output.stdout[..4].try_into().unwrap()) as usize
+        );
+        serde_json::from_slice(&output.stdout[4..]).unwrap()
+    }
+
+    fn send(&self, args: &[&str], msg: Value) -> Value {
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        self.frame(args, bytes.len() as u32, &bytes)
+    }
+}
+impl Drop for Profile {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn manual_browser_links_appear_in_the_same_queue_without_starting_it() {
+    let p = Profile::new("manual");
+    let link =
+        json!({"cmd":"add","url":"https://example.org/My%20file.zip?token=private#fragment"});
+    assert_eq!(
+        p.send(&[CHROME], json!({"cmd":"status"})),
+        json!({"ok":true,"online":false})
+    );
+    let result = p.send(&["/tmp/host.json", FIREFOX], link.clone());
+    assert_eq!(result, json!({"ok":true,"online":false,"id":1}));
+    let duplicate = p.send(&[CHROME], link);
+    assert_eq!(duplicate["ok"], false);
+    assert!(!duplicate.to_string().contains("private"));
+    let jobs = p.db().jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].output, p.0.join("My file.zip"));
+    assert_eq!(jobs[0].status, Status::Queued);
+    assert_eq!(jobs[0].connections, 4);
+    assert!(!jobs[0].source.contains("private"));
+    assert!(!p.0.join("linuxidm/control.sock").exists());
+}
+
+#[test]
+fn invalid_frames_origins_and_unsafe_links_cannot_enqueue_or_control_jobs() {
+    let p = Profile::new("reject");
+    let msg = json!({"cmd":"add","url":"https://example.org/file.zip"});
+    assert_eq!(p.send(&["chrome-extension://wrong/"], msg)["ok"], false);
+    assert_eq!(p.frame(&[CHROME], 65537, b"")["ok"], false);
+    assert_eq!(p.frame(&[CHROME], 300, b"{}")["ok"], false);
+    assert_eq!(p.frame(&[CHROME], 3, b"bad")["ok"], false);
+    for msg in [
+        json!({"cmd":"stop"}),
+        json!({"cmd":"add","url":"https://example.org/file","output":"/tmp/file"}),
+        json!({"cmd":"add","url":"https://example.org/file","automatic":true}),
+    ] {
+        assert_eq!(p.send(&[CHROME], msg)["ok"], false);
+    }
+    std::fs::write(p.0.join("existing"), "unchanged").unwrap();
+    std::fs::write(p.0.join("archive.part"), "partial").unwrap();
+    for link in [
+        "file:///tmp/file",
+        "javascript:alert(1)",
+        "https://user:secret@example.org/file",
+        "https://example.org/%2Fetc%2Ffile",
+        "https://example.org/.profile",
+        "https://example.org/abc%00.png",
+        "https://example.org/abc%E2%80%AE.png",
+        "https://example.org/archive",
+        "https://example.org/existing",
+    ] {
+        let result = p.send(&[CHROME], json!({"cmd":"add","url":link}));
+        assert_eq!(result["ok"], false, "{link}");
+        assert!(!result.to_string().contains("secret"));
+    }
+    assert!(p.db().jobs().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("existing")).unwrap(),
+        "unchanged"
+    );
+}

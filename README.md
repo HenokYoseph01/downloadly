@@ -88,6 +88,74 @@ per file, two simultaneous downloads and unlimited speed.
   Use the [systemd user service](#optional-startup-at-login) to run downloads
   automatically. Login startup, notifications and tray mode are opt-in.
 
+## Browser integration
+
+Right-click a direct HTTP or HTTPS link, image, audio or video and select
+**Download with LinuxIDM**. The toolbar icon shows the most recent result and
+whether the service is running. Manual requests join the shared queue even
+when the service is stopped. Start it in the desktop app when you're ready.
+
+### Install for your user
+
+From the repository root, with Python 3 and Cargo on your PATH, run
+
+```sh
+python3 browser/install.py --browser chrome
+```
+
+Use `brave`, `chromium` or `firefox` in place of `chrome`, or omit
+`--browser` to register all four. The script builds a release binary, copies
+it to `~/.local/lib/linuxidm/linuxidm-browser` and registers it with the
+selected browsers. Run it again after changing the native host. No sudo
+or running desktop window is required.
+
+1. In Chrome or Chromium, open `chrome://extensions`. In Brave, open
+   `brave://extensions`. Turn on **Developer mode**, choose **Load unpacked**
+   and select the **browser/extension** directory in this repository.
+   In Firefox, use `about:debugging#/runtime/this-firefox` → **Load Temporary
+   Add-on** and select `browser/extension/manifest.json` again after each
+   browser restart.
+2. Open the LinuxIDM toolbar popup. **Service stopped** means the host is
+   connected. If it says **Host unavailable**, check your installation and
+   browser profile. The installer targets standard Linux user profiles.
+   Sandboxed browser packages may need additional native messaging support.
+3. To test without transferring a large file, right-click the
+   [example page](https://example.org/) link and send it to LinuxIDM.
+   Check the desktop queue or run `cargo run --manifest-path engine/Cargo.toml -- list`.
+
+LinuxIDM uses your saved folder and connection count, falling back to your
+system Downloads folder. The native host derives a file name from the link
+and rejects unsafe names and existing files. Use **New download** in the
+desktop app to choose a different name.
+
+### Optional automatic capture
+
+Open the extension popup, turn on **Automatic capture**, choose file
+extensions and excluded hostnames, then click **Save changes**. Allow the
+browser's download permission when prompted. Turning capture off and saving
+removes that permission. Exclusions cover subdomains, the file host and the
+referring site when supplied. They only apply to automatic capture.
+
+The extension skips private browsing, redirects reported by the browser,
+downloads started by other extensions and files that finish before they
+can be paused. When the service is running, it pauses a matching browser
+transfer and cancels that copy only after LinuxIDM confirms a queue entry.
+If the handoff fails, it asks the browser to resume. A queue entry does
+not guarantee the server will accept the new request.
+
+**Use direct file links.** LinuxIDM sends no browser cookies, authorization
+headers or form data. Exclude sites that require sign-in. A signed URL can
+itself grant access and is kept in the [local queue](#storage-and-library)
+until completion or cancellation. The extension stores only capture settings
+and a result message. It has no page scripts or browsing-history permission.
+
+The host uses [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
+and [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging).
+It accepts only status and add requests from the registered extension IDs.
+It has no network listener. To remove it, remove the extension in the
+browser and run `python3 browser/install.py --uninstall --browser chrome`
+with the same browser selection you used for installation.
+
 ## Command line on Ubuntu
 
 Install `build-essential` and `ca-certificates` with apt and use a stable
@@ -347,6 +415,10 @@ uncheckpointed bytes again. On restart, the saved layout stays fixed and
   temporary files. An abrupt shutdown may leave files to inspect manually.
 
 ## Verify
+
+Run `node --test browser/test.cjs` from the repository root for the extension
+tests. The engine test suite also exercises the native host with an isolated
+state directory, including malformed frames, URL restrictions and duplicates.
 
 The desktop crate has its own lockfile. Run `cargo test --locked
 --manifest-path desktop/Cargo.toml` from the repository root to check
