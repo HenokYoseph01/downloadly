@@ -1,0 +1,68 @@
+use crate::{ManagerError, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Mint,
+    Ocean,
+    Iris,
+    Rose,
+    Amber,
+    Lime,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Preferences {
+    pub directory: Option<PathBuf>,
+    pub connections: usize,
+    pub jobs: usize,
+    pub speed_kbps: u32,
+    pub notifications: bool,
+    pub tray: bool,
+    pub light: bool,
+    pub accent: Accent,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            connections: 1,
+            jobs: 2,
+            speed_kbps: 0,
+            notifications: false,
+            tray: false,
+            light: false,
+            accent: Accent::default(),
+        }
+    }
+}
+
+impl Preferences {
+    pub(crate) fn check_limits(&self) -> Result<()> {
+        if !(1..=crate::MAX_CONNECTIONS).contains(&self.connections)
+            || !(1..=16).contains(&self.jobs)
+        {
+            return Err(ManagerError::Invalid(
+                "Connections and simultaneous downloads must be between 1 and 16".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.check_limits()?;
+        if let Some(path) = &self.directory {
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(ManagerError::Invalid(
+                    "Choose an existing download folder".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}

@@ -279,9 +279,14 @@ async fn receive(
             if size.is_some_and(|n| chunk.len() as u64 > n - bytes) {
                 return Err(io::Error::other("response exceeded the expected size").into());
             }
-            writer.write_all(&chunk).await?;
-            bytes += chunk.len() as u64;
-            progress(bytes, size, offset, false);
+            let mut remaining = &chunk[..];
+            while !remaining.is_empty() {
+                let n = crate::bandwidth::grant(remaining.len()).await?;
+                writer.write_all(&remaining[..n]).await?;
+                remaining = &remaining[n..];
+                bytes += n as u64;
+                progress(bytes, size, offset, false);
+            }
         }
         Ok(())
     }

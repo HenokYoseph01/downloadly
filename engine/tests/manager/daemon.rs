@@ -156,3 +156,191 @@ fn fills_spare_slot_while_first_transfer_is_stalled() {
     f.run(&["cancel", "1"]);
     wait_until(|| f.run(&["history"]).contains("Cancelled"));
 }
+
+#[test]
+fn live_preferences_limit_downloads_and_keep_active_time_across_restart() {
+    let f = Fixture::new();
+    let _service = Service(&f);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    f.run(&["start"]);
+    let configure = |jobs| {
+        let mut socket = UnixStream::connect(f.0.join("linuxidm/control.sock")).unwrap();
+        let request = serde_json::json!({"cmd":"configure","preferences":{"jobs":jobs,"connections":3,"speed_kbps":100}});
+        writeln!(socket, "{request}").unwrap();
+        BufReader::new(socket).lines().next().unwrap().unwrap()
+    };
+    assert!(configure(1).contains("\"ok\""));
+    assert!(configure(0).contains("\"error\""));
+    assert!(f.run(&["status"]).contains("up to 1"));
+    f.run(&["add", &format!("{url}/one"), "--connections", "1"]);
+    f.run(&["add", &format!("{url}/two")]);
+    let (mut first, _) = accept(&listener);
+    first
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nETag: \"v1\"\r\n\r\n")
+        .unwrap();
+    first.write_all(&[1; 50_000]).unwrap();
+    let db = f.manager();
+    wait_until(|| db.jobs().unwrap()[0].bytes == 50_000);
+    assert_eq!(db.jobs().unwrap()[1].status, Status::Queued);
+    assert_eq!(db.jobs().unwrap()[1].connections, 3);
+    assert!(configure(2).contains("\"ok\""));
+    let (_stream, req) = accept(&listener);
+    assert!(req.contains("/two"));
+    f.run(&["stop"]);
+    let before = db.jobs().unwrap()[0].elapsed_ms.unwrap();
+    assert!(before >= 480, "speed limit ignored, {before} ms");
+    std::thread::sleep(Duration::from_millis(300));
+    f.run(&["start"]);
+    assert_eq!(db.jobs().unwrap()[0].elapsed_ms, Some(before));
+    let resumed = Instant::now();
+    f.run(&["resume", "1"]);
+    let (mut second, headers) = accept(&listener);
+    assert!(headers.to_ascii_lowercase().contains("range: bytes=50000-"));
+    second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 50000-99999/100000\r\nContent-Length: 50000\r\nETag: \"v1\"\r\n\r\n").unwrap();
+    second.write_all(&[2; 50_000]).unwrap();
+    wait_until(|| db.jobs().unwrap()[0].status == Status::Completed);
+    let total = f.manager().jobs().unwrap()[0].elapsed_ms.unwrap();
+    assert!(total >= before + 480);
+    assert!(total <= before + resumed.elapsed().as_millis() as u64 + 1);
+    assert_eq!(db.preferences().unwrap().connections, 3);
+    assert!(f.run(&["history"]).contains("ACTIVE TIME"));
+}
+
+#[test]
+fn legacy_history_has_unknown_duration_and_remains_readable() {
+    let f = Fixture::new();
+    f.run(&["add", "https://example.org/archive"]);
+    let db = rusqlite::Connection::open(f.0.join("linuxidm/downloads.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE jobs DROP COLUMN elapsed_ms; DROP TABLE preferences;
+        UPDATE jobs SET status='completed', created_at=10, finished_at=110, bytes=42;",
+    )
+    .unwrap();
+    drop(db);
+    let manager = f.manager();
+    let job = &manager.jobs().unwrap()[0];
+    assert_eq!(job.bytes, 42);
+    assert_eq!(job.elapsed_ms, None);
+    assert_eq!(
+        manager.preferences().unwrap(),
+        linuxidm::Preferences::default()
+    );
+}
+
+#[test]
+fn color_themes_round_trip_and_older_settings_default_to_mint() {
+    use linuxidm::{Accent, Preferences};
+    let f = Fixture::new();
+    let mut prefs: Preferences = serde_json::from_str(r#"{"light":true,"jobs":3}"#).unwrap();
+    assert_eq!(prefs.accent, Accent::Mint);
+    assert!(serde_json::from_str::<Preferences>(r#"{"accent":"unknown"}"#).is_err());
+    for color in ["mint", "ocean", "iris", "rose", "amber", "lime"] {
+        prefs.accent = serde_json::from_value(serde_json::json!(color)).unwrap();
+        f.manager().save_preferences(&prefs).unwrap();
+        assert_eq!(f.manager().preferences().unwrap(), prefs);
+    }
+}
+
+#[tokio::test]
+async fn upgrade_ignores_a_stopped_or_compatible_service() {
+    use linuxidm::daemon::{Reply, Request, call, upgrade};
+    let f = Fixture::new();
+    let _service = Service(&f);
+    let dir = f.0.join("linuxidm");
+    f.run(&["start"]);
+    let Some(Reply::Status { pid, .. }) = call(&dir, &Request::Status).await.unwrap() else {
+        panic!("missing service");
+    };
+    upgrade(&dir, std::process::id()).await.unwrap();
+    upgrade(&dir, pid).await.unwrap();
+    assert!(matches!(call(&dir, &Request::Status).await.unwrap(),
+        Some(Reply::Status {pid: current, ..}) if current == pid));
+    f.run(&["stop"]);
+    upgrade(&dir, pid).await.unwrap();
+    assert!(!dir.join("control.sock").exists());
+}
+
+#[tokio::test]
+async fn upgrade_waits_for_idle_and_loads_preferences_saved_while_waiting() {
+    use linuxidm::daemon::{Reply, Request, call, upgrade};
+    use linuxidm::{Accent, Preferences};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::time::{sleep, timeout};
+
+    let f = Fixture::new();
+    let dir = f.0.join("linuxidm");
+    let db = f.manager();
+    let id = db
+        .enqueue("https://example.org/file", &f.0.join("file"), 1, 0)
+        .unwrap();
+    let socket = dir.join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let pid = std::process::id();
+
+    // Model the old wire format and make the job idle only after the first poll.
+    let legacy = async {
+        let mut polls = 0;
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let response = match serde_json::from_str::<Request>(&line).unwrap() {
+                Request::Status => json!({"result":"status","pid":pid,"jobs":3}),
+                Request::List => {
+                    polls += 1;
+                    let jobs = db.jobs().unwrap();
+                    if polls == 1 {
+                        db.pause(id).unwrap();
+                        db.save_preferences(&Preferences {
+                            jobs: 5,
+                            accent: Accent::Ocean,
+                            ..Preferences::default()
+                        })
+                        .unwrap();
+                    }
+                    json!({"result":"jobs","jobs":jobs})
+                }
+                Request::Stop => {
+                    assert!(polls >= 2);
+                    drop(listener);
+                    fs::remove_file(&socket).unwrap();
+                    stream.write_all(b"{\"result\":\"ok\"}\n").await.unwrap();
+                    break;
+                }
+                _ => panic!("unexpected request to old service"),
+            };
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        while !socket.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            call(&dir, &Request::Status).await.unwrap(),
+            Some(Reply::Status {
+                jobs: 5,
+                supports_preferences: true,
+                ..
+            })
+        ));
+        assert_eq!(db.jobs().unwrap()[0].status, Status::Paused);
+        assert!(matches!(
+            call(&dir, &Request::Stop).await.unwrap(),
+            Some(Reply::Ok)
+        ));
+    };
+    timeout(Duration::from_secs(6), async {
+        let (result, ()) = tokio::join!(upgrade(&dir, pid), legacy);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}

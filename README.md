@@ -15,7 +15,7 @@ On Ubuntu 24.04, use stable Rust from [rustup](https://rustup.rs/) and run
 these commands from the repository root.
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ca-certificates xdg-utils zenity
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ca-certificates xdg-utils zenity libnotify-bin libayatana-appindicator3-1
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
@@ -35,6 +35,56 @@ debug build, launch `./desktop/target/debug/linuxidm-desktop` directly.
 - Use a row's controls to pause, resume or retry. Click the filename or
   three dots to inspect details, open its folder or cancel the job.
   For expired URLs, use [the refresh command](#replace-an-expired-url).
+
+### Active download time
+
+Completed rows show the duration next to the file size. Open a job's details
+to see **Active time** and its finish date. The CLI also shows active time
+in `list`, `watch` and `history`. The timer adds up the time spent running
+each attempt, including retries and network waits. Time spent queued or
+paused is excluded. The engine checkpoints the timer with progress and at
+least once a second while running, so a crash may lose the last interval.
+
+Existing history is preserved. Previously completed files have no timing
+record, so their details show **Unavailable**. For older partial downloads,
+timing starts with their first attempt after the upgrade.
+
+### Background service updates
+
+The desktop applies settings live when the running service supports them.
+If it finds an older service without live settings, it waits for all running
+and queued downloads to finish or be paused, then replaces the service using
+the updated desktop executable. This continues even if you close the window.
+You can save preferences while waiting. Paused jobs stay paused and a stopped
+service stays stopped.
+
+If you use the optional systemd unit, install the updated CLI at the same
+path first. The desktop asks systemd to restart the unit when idle once the
+executable has been replaced. The app does not download or install updates.
+
+### Preferences
+
+Click the gear at the bottom left or press **Ctrl+,**. Save changes to apply
+them across restarts. The defaults keep the dark theme with one connection
+per file, two simultaneous downloads and unlimited speed.
+
+- **Color theme** offers Mint, Ocean, Iris, Rose, Amber and Lime. Preview
+  each in light or dark mode. **Cancel** or Escape restores the saved look.
+- The default folder and connection count prefill the new download form.
+  The CLI uses the connection count unless you pass `--connections`.
+  Relative CLI paths still use your current working directory.
+- **Simultaneous downloads** changes the service's job limit live. Lowering
+  it allows current transfers to finish before more jobs start.
+- **Speed limit** is in decimal KB/s (1,000 bytes per second). Enter 0 for
+  unlimited. The daemon shares the cap across its jobs and their segments.
+  Each independent foreground CLI process has its own budget.
+- **Download notifications** uses `notify-send` on completion or failure.
+  **Close to system tray** hides the window and provides a menu for showing
+  or quitting it. The desktop environment must support AppIndicator.
+- **Open at login** registers the current app executable in your XDG
+  autostart folder. It opens the window without starting queued transfers.
+  Use the [systemd user service](#optional-startup-at-login) to run downloads
+  automatically. Login startup, notifications and tray mode are opt-in.
 
 ## Command line on Ubuntu
 
@@ -83,7 +133,7 @@ cargo run -- stop
 
 With the daemon running, `add` and `resume` return after queuing the job.
 Relative outputs use the directory where you ran `add`. The daemon honors
-priority and runs up to `--jobs` files at once (default 2, range 1–16).
+priority and uses your saved job limit unless you pass `--jobs` (1–16).
 `stop` waits for active jobs to pause and leaves waiting jobs queued.
 Resuming a paused job after restarting requires `resume ID`. Files without a
 strong validator may need to restart from zero. Direct URL downloads and
@@ -218,7 +268,7 @@ to `DownloadManager::open`. The CLI installs SIGINT and SIGTERM handlers separat
 
 ## Parallel downloads
 
-From `engine/`, pass a connection limit from 1 to 16. The default is 1.
+From `engine/`, pass a connection limit from 1 to 16 to override the saved default.
 
 ```sh
 cargo run -- 'https://proof.ovh.net/files/100Mb.dat' parallel.bin --connections 8

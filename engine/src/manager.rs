@@ -1,13 +1,20 @@
+use crate::Preferences;
+use crate::bandwidth::{LIMITER, Limiter};
 use crate::store::{Claim, Store};
 use crate::{Job, ManagerError, Result, download, interrupt};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 pub struct DownloadManager {
     store: Store,
+    limiter: Arc<Limiter>,
+    job_limit: Cell<usize>,
+    notifications: Cell<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -20,9 +27,34 @@ pub struct QueueReport {
 impl DownloadManager {
     /// Open the queue in a private state directory. No network activity occurs here.
     pub fn open(dir: &Path) -> Result<Self> {
+        let store = Store::open(dir)?;
+        let prefs = store.preferences()?;
         Ok(Self {
-            store: Store::open(dir)?,
+            store,
+            limiter: Arc::new(Limiter::new(prefs.speed_kbps)),
+            job_limit: Cell::new(prefs.jobs),
+            notifications: Cell::new(prefs.notifications),
         })
+    }
+
+    pub fn preferences(&self) -> Result<Preferences> {
+        self.store.preferences()
+    }
+
+    pub fn saved_preferences(&self) -> Result<Option<Preferences>> {
+        self.store.saved_preferences()
+    }
+
+    pub fn save_preferences(&self, prefs: &Preferences) -> Result<()> {
+        self.store.save_preferences(prefs)?;
+        self.limiter.set(prefs.speed_kbps);
+        self.job_limit.set(prefs.jobs);
+        self.notifications.set(prefs.notifications);
+        Ok(())
+    }
+
+    pub fn job_limit(&self) -> usize {
+        self.job_limit.get()
     }
 
     pub fn enqueue(
@@ -86,7 +118,12 @@ impl DownloadManager {
         }
         {
             let mut part = crate::partial::Partial::existing(&old, &claim.output)?;
-            let verified = crate::downloader::verify(&part, &url, verifying).await?;
+            let verified = LIMITER
+                .scope(
+                    self.limiter.clone(),
+                    crate::downloader::verify(&part, &url, verifying),
+                )
+                .await?;
             self.store.replace_url(&mut claim, &url, || {
                 part.stage_refresh(&url, &verified.target, verified.etag, verified.size)
             })?;
@@ -117,19 +154,29 @@ impl DownloadManager {
         shutdown: &Cell<bool>,
     ) -> Result<u64> {
         let id = claim.id;
+        let started = Instant::now();
+        let elapsed = || {
+            claim
+                .elapsed_ms
+                .saturating_add(started.elapsed().as_millis() as u64)
+        };
+        let mut checkpoint = claim.elapsed_ms;
         let snapshot = Cell::new((claim.bytes, claim.size));
         let mut last = snapshot.get();
         let mut db_error = None;
         let result = interrupt::JOB_STOP
             .scope(Cell::new(false), async {
-                let transfer = download(
-                    &claim.url,
-                    &claim.output,
-                    claim.connections,
-                    |bytes, size, offset, finished| {
-                        snapshot.set((bytes, size));
-                        progress(bytes, size, offset, finished);
-                    },
+                let transfer = LIMITER.scope(
+                    self.limiter.clone(),
+                    download(
+                        &claim.url,
+                        &claim.output,
+                        claim.connections,
+                        |bytes, size, offset, finished| {
+                            snapshot.set((bytes, size));
+                            progress(bytes, size, offset, finished);
+                        },
+                    ),
                 );
                 tokio::pin!(transfer);
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -140,8 +187,10 @@ impl DownloadManager {
                         _ = tick.tick(), if db_error.is_none() => {
                             let current = snapshot.get();
                             let check = self.store.stopping(id).and_then(|stop| {
-                                if current != last {
-                                    self.store.update(id, current.0, current.1)?;
+                                let ms = elapsed();
+                                if current != last || ms - checkpoint >= 1000 {
+                                    self.store.update(id, current.0, current.1, ms)?;
+                                    checkpoint = ms;
                                     last = current;
                                 }
                                 Ok(stop)
@@ -169,7 +218,16 @@ impl DownloadManager {
                 bytes = 0;
             }
         }
-        self.store.finish(&claim, bytes, size, &result)?;
+        self.store.finish(&claim, bytes, size, elapsed(), &result)?;
+        if self.notifications.get() {
+            match &result {
+                Ok(_) => notify("Download complete", &claim.output),
+                Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                    notify("Download failed", &claim.output)
+                }
+                _ => (),
+            }
+        }
         if let Some(e) = db_error {
             return Err(e);
         }
@@ -203,6 +261,7 @@ impl DownloadManager {
                 "job limit must be between 1 and 16".into(),
             ));
         }
+        self.job_limit.set(limit);
         tokio::pin!(shutdown);
         let stopping = Cell::new(false);
         let mut tasks = FuturesUnordered::new();
@@ -212,7 +271,7 @@ impl DownloadManager {
             if interrupt::check().is_err() || error.is_some() {
                 stopping.set(true);
             }
-            while tasks.len() < limit && !stopping.get() {
+            while tasks.len() < self.job_limit.get() && !stopping.get() {
                 match self.store.claim(None) {
                     Ok(Some(job)) => tasks.push(self.execute(job, |_, _, _, _| {}, &stopping)),
                     Ok(None) => break,
@@ -233,7 +292,7 @@ impl DownloadManager {
                 }
                 // Also notice jobs inserted directly by other library users.
                 _ = tokio::time::sleep(Duration::from_millis(350)),
-                    if persistent && !stopping.get() && tasks.len() < limit => continue,
+                    if persistent && !stopping.get() => continue,
                 result = tasks.next(), if !tasks.is_empty() => result,
             };
             match next {
@@ -253,5 +312,27 @@ impl DownloadManager {
             return Err(e);
         }
         Ok(report)
+    }
+}
+
+// Notifications are best effort. Reap the helper without blocking other jobs.
+fn notify(title: &str, path: &Path) {
+    let Some(name) = path.file_name() else { return };
+    let name = name
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    if let Ok(mut child) = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=LinuxIDM",
+            "--icon=folder-download",
+            "--",
+            title,
+            &name,
+        ])
+        .spawn()
+    {
+        std::thread::spawn(move || child.wait());
     }
 }

@@ -19,6 +19,7 @@ const HELP: &str = "Usage:
 
 fn parse_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
+    default_connections: usize,
 ) -> Option<(Vec<std::ffi::OsString>, usize)> {
     let mut args = args.into_iter();
     let mut positional = Vec::new();
@@ -35,7 +36,7 @@ fn parse_args(
             positional.push(arg);
         }
     }
-    let count = count.unwrap_or(1);
+    let count = count.unwrap_or(default_connections);
     ((1..=MAX_CONNECTIONS).contains(&count) && (1..=2).contains(&positional.len()))
         .then_some((positional, count))
 }
@@ -83,7 +84,7 @@ async fn run() -> Result<()> {
     match command.as_str() {
         "start" | "daemon" | "run" => {
             let limit: usize = match &args[..] {
-                [_] => 2,
+                [_] => DownloadManager::open(&dir)?.job_limit(),
                 [_, flag, n] if flag == "--jobs" => n
                     .to_str()
                     .and_then(|s| s.parse().ok())
@@ -107,7 +108,7 @@ async fn run() -> Result<()> {
                 Request::Stop
             };
             match daemon::call(&dir, &request).await? {
-                Some(Reply::Status { pid, jobs }) => {
+                Some(Reply::Status { pid, jobs, .. }) => {
                     println!("Daemon running (PID {pid}, up to {jobs} active jobs)")
                 }
                 Some(Reply::Ok) => println!("Daemon stopped"),
@@ -197,7 +198,8 @@ async fn run() -> Result<()> {
                     args.drain(index..=index + 1);
                 }
             }
-            let (args, connections) = parse_args(args).ok_or_else(usage)?;
+            let defaults = DownloadManager::open(&dir)?.preferences()?;
+            let (args, connections) = parse_args(args, defaults.connections).ok_or_else(usage)?;
             let url = args[0].to_str().ok_or_else(usage)?;
             let output = args
                 .get(1)
@@ -315,8 +317,23 @@ async fn watch(dir: &Path) -> Result<()> {
     }
 }
 
+fn elapsed_text(ms: Option<u64>) -> String {
+    match ms {
+        None => "-".into(),
+        Some(ms) if ms < 1000 => format!("{ms}ms"),
+        Some(ms) => format!(
+            "{}:{:02}:{:02}",
+            ms / 3600000,
+            ms / 60000 % 60,
+            ms / 1000 % 60
+        ),
+    }
+}
+
 fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
-    println!("ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              OUTPUT");
+    println!(
+        "ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              ACTIVE TIME   OUTPUT"
+    );
     for job in jobs {
         if command == "history" && !job.status.is_terminal() {
             continue;
@@ -338,12 +355,13 @@ fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
         };
         let err = job.error.map(|s| format!(" ({s})")).unwrap_or_default();
         println!(
-            "{:<4} {:<12} {:<10} {:<10} {:<26} {}{}",
+            "{:<4} {:<12} {:<10} {:<10} {:<26} {:<13} {}{}",
             job.id,
             status,
             job.priority,
             percentage,
             format!("{} / {size}", job.bytes),
+            elapsed_text(job.elapsed_ms),
             job.output.display(),
             err
         );
@@ -370,7 +388,7 @@ fn ignores_query_strings_and_fragments() {
 
 #[test]
 fn parses_connection_limit() {
-    let parse = |args: &str| parse_args(args.split_whitespace().map(Into::into)).map(|(_, n)| n);
+    let parse = |args: &str| parse_args(args.split_whitespace().map(Into::into), 1).map(|(_, n)| n);
     assert_eq!(parse("url"), Some(1));
     assert_eq!(parse("url file --connections 8"), Some(8));
     assert_eq!(parse("--connections 2 url"), Some(2));

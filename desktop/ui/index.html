@@ -16,9 +16,18 @@
         <h2>File types</h2>
         <div id="types"></div>
       </nav>
-      <button id="service" title="Manage background service">
-        <i></i><span>Connecting…</span><span data-icon="settings"></span>
-      </button>
+      <div class="sidebar-actions">
+        <button id="service" title="Manage background service" aria-label="Manage background service">
+          <i></i><span>Connecting…</span>
+        </button>
+        <button
+          class="icon"
+          id="settings"
+          title="Preferences (Ctrl+,)"
+          aria-label="Preferences"
+          data-icon="settings"
+        ></button>
+      </div>
     </aside>
     <main>
       <header>
@@ -41,8 +50,8 @@
           <svg viewBox="0 0 600 100" preserveAspectRatio="none" aria-hidden="true">
             <defs>
               <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
-                <stop stop-color="#54ecc1" stop-opacity=".30" />
-                <stop offset="1" stop-color="#54ecc1" stop-opacity=".01" />
+                <stop stop-opacity=".30" />
+                <stop offset="1" stop-opacity=".01" />
               </linearGradient>
             </defs>
             <path
@@ -52,13 +61,7 @@
               fill="none"
             />
             <path id="fill" fill="url(#area)" />
-            <path
-              id="line"
-              stroke="#52e6bb"
-              stroke-width="2"
-              vector-effect="non-scaling-stroke"
-              fill="none"
-            />
+            <path id="line" stroke-width="2" vector-effect="non-scaling-stroke" fill="none" />
           </svg>
           <i id="point"></i><span>60s ago</span><span>Now</span>
         </div>
@@ -140,6 +143,68 @@
         <footer>
           <button class="close" type="button">Cancel</button
           ><button id="submit" class="primary">Add to queue</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="preferences" aria-labelledby="pref-title">
+      <form id="preferences-form">
+        <div class="dialog-title">
+          <h3 id="pref-title">Preferences</h3>
+          <button class="icon close" aria-label="Close" type="button" data-icon="x"></button>
+        </div>
+        <h2>Downloads</h2>
+        <div class="destination">
+          <label>Default folder<input id="default-folder" required /></label>
+          <button
+            type="button"
+            id="pick-default"
+            aria-label="Choose default folder"
+            title="Choose default folder"
+            data-icon="folder"
+          ></button>
+        </div>
+        <div class="pair">
+          <label
+            >Connections per file<input id="default-connections" type="number" required min="1" max="16"
+          /></label>
+          <label
+            >Simultaneous downloads<input id="job-limit" type="number" required min="1" max="16"
+          /></label>
+        </div>
+        <label class="speed-setting"
+          ><span>Speed limit <small>Shared across active jobs. 0 means unlimited.</small></span>
+          <span class="units"
+            ><input id="speed-limit" type="number" min="0" max="4294967295" required /> KB/s</span
+          >
+        </label>
+        <h2>Desktop</h2>
+        <label class="toggle"
+          ><span>Download notifications<small>When a download completes or fails</small></span
+          ><input id="notifications" type="checkbox" role="switch"
+        /></label>
+        <label class="toggle"
+          ><span>Close to system tray<small>Use the tray menu to reopen or quit the app.</small></span
+          ><input id="tray" type="checkbox" role="switch"
+        /></label>
+        <label class="toggle"
+          ><span>Open at login<small>Opens the window without starting the queue.</small></span
+          ><input id="startup" type="checkbox" role="switch"
+        /></label>
+        <label class="toggle"
+          ><span>Light theme</span><input id="light" type="checkbox" role="switch"
+        /></label>
+        <fieldset id="palette">
+          <legend>Color theme</legend>
+          <label data-accent="mint"><input type="radio" name="accent" value="mint" />Mint</label
+          ><label data-accent="ocean"><input type="radio" name="accent" value="ocean" />Ocean</label
+          ><label data-accent="iris"><input type="radio" name="accent" value="iris" />Iris</label
+          ><label data-accent="rose"><input type="radio" name="accent" value="rose" />Rose</label
+          ><label data-accent="amber"><input type="radio" name="accent" value="amber" />Amber</label
+          ><label data-accent="lime"><input type="radio" name="accent" value="lime" />Lime</label>
+        </fieldset>
+        <footer>
+          <button class="close" type="button">Cancel</button>
+          <button class="primary" id="save-settings">Save changes</button>
         </footer>
       </form>
     </dialog>

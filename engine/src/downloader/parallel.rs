@@ -393,8 +393,13 @@ async fn worker(
                 {
                     return Err(io::Error::other("extra bytes after segment").into());
                 }
-                write(&chunk)?;
-                span.start += n;
+                let mut remaining = &chunk[..];
+                while !remaining.is_empty() {
+                    let count = crate::bandwidth::grant(remaining.len()).await?;
+                    write(&remaining[..count])?;
+                    remaining = &remaining[count..];
+                    span.start += count as u64;
+                }
                 if span.start == span.end {
                     return Ok(RangeOutcome::Complete);
                 }

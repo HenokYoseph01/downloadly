@@ -3,7 +3,7 @@ Description=LinuxIDM background download manager
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/linuxidm daemon --jobs 2
+ExecStart=%h/.local/bin/linuxidm daemon
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=60s

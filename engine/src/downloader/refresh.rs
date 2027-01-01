@@ -113,7 +113,11 @@ pub(crate) async fn verify(
             if chunk.len() as u64 > end - pos {
                 return Err(mismatch());
             }
-            for bytes in chunk.chunks(buffer.len()) {
+            let mut remaining = &chunk[..];
+            while !remaining.is_empty() {
+                let n = crate::bandwidth::grant(remaining.len().min(buffer.len())).await?;
+                let (bytes, rest) = remaining.split_at(n);
+                remaining = rest;
                 let local = &mut buffer[..bytes.len()];
                 part.file.read_exact_at(local, pos)?;
                 if bytes != local {

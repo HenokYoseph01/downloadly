@@ -1,3 +1,4 @@
+use crate::Preferences;
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub struct Job {
     pub priority: i32,
     pub bytes: u64,
     pub size: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
     pub error: Option<String>,
@@ -69,6 +72,7 @@ pub(crate) struct Claim {
     pub connections: usize,
     pub bytes: u64,
     pub size: Option<u64>,
+    pub elapsed_ms: u64,
     _lock: File,
 }
 
@@ -101,6 +105,9 @@ impl Store {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("
+            CREATE TABLE IF NOT EXISTS preferences (
+                id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY,
                 url TEXT,
@@ -110,6 +117,7 @@ impl Store {
                 priority INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('queued','running','pausing','cancelling','paused','completed','failed','cancelled')),
                 bytes INTEGER NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER,
                 size INTEGER,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 finished_at INTEGER,
@@ -134,6 +142,30 @@ impl Store {
         };
         store.recover()?;
         Ok(store)
+    }
+
+    pub fn saved_preferences(&self) -> Result<Option<Preferences>> {
+        let json: Option<String> = self
+            .db
+            .query_row("SELECT settings FROM preferences WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(json) = json else { return Ok(None) };
+        let prefs: Preferences = serde_json::from_str(&json).map_err(io::Error::other)?;
+        prefs.check_limits()?;
+        Ok(Some(prefs))
+    }
+
+    pub fn preferences(&self) -> Result<Preferences> {
+        Ok(self.saved_preferences()?.unwrap_or_default())
+    }
+
+    pub fn save_preferences(&self, prefs: &Preferences) -> Result<()> {
+        prefs.validate()?;
+        let json = serde_json::to_string(prefs).map_err(io::Error::other)?;
+        self.db.execute("INSERT INTO preferences(id,settings) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings", [json])?;
+        Ok(())
     }
 
     fn transaction(&self) -> Result<Transaction<'_>> {
@@ -168,6 +200,15 @@ impl Store {
 
     fn recover(&self) -> Result<()> {
         let tx = self.transaction()?;
+        // The immediate transaction serializes first launch by a CLI and GUI.
+        // NULL is intentional: historical queue time is not transfer time.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='elapsed_ms')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute("ALTER TABLE jobs ADD COLUMN elapsed_ms INTEGER", [])?;
+        }
         let ids = tx
             .prepare("SELECT id FROM jobs WHERE status IN ('running','pausing','cancelling')")?
             .query_map([], |row| row.get::<_, i64>(0))?
@@ -246,7 +287,7 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO jobs(url,source,output,connections,priority,status) VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO jobs(url,source,output,connections,priority,status,elapsed_ms) VALUES(?1,?2,?3,?4,?5,?6,0)",
             params![
                 url.as_str(),
                 source.as_str(),
@@ -300,10 +341,10 @@ impl Store {
     }
 
     fn lock_job(&self, id: i64, allow_queued: bool) -> Result<Claim> {
-        let (url, output, connections, bytes, size) = self
+        let (url, output, connections, bytes, size, elapsed_ms) = self
             .db
             .query_row(
-                "SELECT url, output, connections,bytes,size FROM jobs
+                "SELECT url, output, connections,bytes,size,coalesce(elapsed_ms,0) FROM jobs
             WHERE id=?1 AND (status IN ('paused','failed') OR (?2 AND status='queued'))",
                 params![id, allow_queued],
                 |r| {
@@ -313,6 +354,7 @@ impl Store {
                         r.get::<_, usize>(2)?,
                         r.get(3)?,
                         r.get(4)?,
+                        r.get(5)?,
                     ))
                 },
             )
@@ -328,6 +370,7 @@ impl Store {
             connections,
             bytes,
             size,
+            elapsed_ms,
             _lock: lock,
         })
     }
@@ -392,10 +435,10 @@ impl Store {
         )?)
     }
 
-    pub fn update(&self, id: i64, bytes: u64, size: Option<u64>) -> Result<()> {
+    pub fn update(&self, id: i64, bytes: u64, size: Option<u64>, elapsed_ms: u64) -> Result<()> {
         self.db.execute(
-            "UPDATE jobs SET bytes=?1,size=?2 WHERE id=?3",
-            params![bytes, size, id],
+            "UPDATE jobs SET bytes=?1,size=?2,elapsed_ms=?4 WHERE id=?3",
+            params![bytes, size, id, elapsed_ms],
         )?;
         Ok(())
     }
@@ -405,6 +448,7 @@ impl Store {
         claim: &Claim,
         bytes: u64,
         size: Option<u64>,
+        elapsed_ms: u64,
         result: &io::Result<u64>,
     ) -> Result<()> {
         let tx = self.transaction()?;
@@ -421,9 +465,9 @@ impl Store {
             Err(e) => ("failed", Some(e.to_string())),
         };
         tx.execute(
-            "UPDATE jobs SET status=?1,bytes=?2,size=?3,error=?4,
+            "UPDATE jobs SET status=?1,bytes=?2,size=?3,error=?4,elapsed_ms=?6,
             finished_at=CASE WHEN ?1!='paused' THEN unixepoch() END WHERE id=?5",
-            params![status, bytes, size, error, claim.id],
+            params![status, bytes, size, error, claim.id, elapsed_ms],
         )?;
         if let Some(message) = error {
             tx.execute(
@@ -438,7 +482,7 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<Job>> {
         let mut query = self.db.prepare(
-            "SELECT id,output,status,connections,priority,bytes,size,created_at,finished_at,error,source
+            "SELECT id,output,status,connections,priority,bytes,size,created_at,finished_at,error,source,elapsed_ms
             FROM jobs ORDER BY priority DESC,id",
         )?;
         let jobs = query
@@ -466,6 +510,7 @@ impl Store {
                     finished_at: r.get(8)?,
                     error: r.get(9)?,
                     source: r.get(10)?,
+                    elapsed_ms: r.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

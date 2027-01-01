@@ -1,18 +1,24 @@
+mod preferences;
 use linuxidm::daemon::{self, Reply, Request, state_dir};
 use linuxidm::{DownloadManager, Job, ManagerError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Mutex;
 use tauri::Manager;
 
 #[derive(Serialize)]
 struct Snapshot {
     online: bool,
+    #[serde(skip)]
+    legacy_pid: Option<u32>,
+    upgrade: Option<String>,
     limit: Option<usize>,
     directory: PathBuf,
     jobs: Vec<Job>,
 }
 
-// Opening the window must never launch a worker or start queued jobs.
+// Reading the queue must never start a stopped service.
 async fn read_jobs(dir: &Path) -> Result<Vec<Job>> {
     match daemon::call(dir, &Request::List).await? {
         Some(Reply::Jobs { jobs }) => Ok(jobs),
@@ -22,17 +28,51 @@ async fn read_jobs(dir: &Path) -> Result<Vec<Job>> {
 }
 
 async fn read_snapshot(dir: &Path, directory: PathBuf) -> Result<Snapshot> {
-    let limit = match daemon::call(dir, &Request::Status).await? {
-        Some(Reply::Status { jobs, .. }) => Some(jobs),
-        None => None,
+    let (limit, legacy_pid) = match daemon::call(dir, &Request::Status).await? {
+        Some(Reply::Status {
+            pid,
+            jobs,
+            supports_preferences,
+        }) => (Some(jobs), (!supports_preferences).then_some(pid)),
+        None => (None, None),
         _ => return Err(ManagerError::Invalid("Unexpected service status".into())),
     };
     Ok(Snapshot {
         online: limit.is_some(),
+        legacy_pid,
+        upgrade: None,
         limit,
         directory,
         jobs: read_jobs(dir).await?,
     })
+}
+
+// Retain the child so repeated snapshots cannot keep spawning replacements.
+// The helper owns the transition, including when the window closes mid-transfer.
+#[derive(Default)]
+struct Handover(Mutex<Option<(u32, Child)>>);
+
+impl Handover {
+    fn check(&self, legacy_pid: Option<u32>) -> Result<Option<String>> {
+        let mut child = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pid, worker)) = child.as_mut() {
+            let exit = worker.try_wait()?;
+            if Some(*pid) == legacy_pid {
+                if exit.is_some_and(|s| !s.success()) {
+                    return Ok(Some("The service update failed. For systemd, update the installed LinuxIDM executable.".into()));
+                }
+                return Ok(Some("pending".into()));
+            }
+            if exit.is_some() {
+                *child = None;
+            }
+        }
+        if let Some(pid) = legacy_pid {
+            *child = Some((pid, daemon::prepare_upgrade(pid)?));
+            return Ok(Some("pending".into()));
+        }
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -45,7 +85,14 @@ async fn snapshot(app: tauri::AppHandle) -> std::result::Result<Snapshot, String
         .filter(|p| p.is_dir())
         .or_else(|| paths.home_dir().ok())
         .unwrap_or_default();
-    read_snapshot(&dir, folder).await.map_err(|e| e.to_string())
+    let mut data = read_snapshot(&dir, folder)
+        .await
+        .map_err(|e| e.to_string())?;
+    data.upgrade = app
+        .state::<Handover>()
+        .check(data.legacy_pid)
+        .unwrap_or_else(|e| Some(format!("Unable to schedule service update. {e}")));
+    Ok(data)
 }
 
 #[derive(Deserialize)]
@@ -65,7 +112,8 @@ enum Desktop {
 async fn perform(dir: &Path, action: Action) -> Result<String> {
     let request = match action {
         Action::Desktop(Desktop::Start) => {
-            daemon::start(dir, 2).await?;
+            let limit = DownloadManager::open(dir)?.job_limit();
+            daemon::start(dir, limit).await?;
             return Ok("Background service started".into());
         }
         Action::Desktop(Desktop::Folder { id }) => {
@@ -96,7 +144,7 @@ async fn perform(dir: &Path, action: Action) -> Result<String> {
     };
     if matches!(
         request,
-        Request::List | Request::Status | Request::Errors { .. }
+        Request::List | Request::Status | Request::Errors { .. } | Request::Configure { .. }
     ) {
         return Err(ManagerError::Invalid("Unknown action".into()));
     }
@@ -152,6 +200,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // daemon::start relaunches the current executable in a separate session.
     // Handle that before initializing GTK so closing the GUI cannot stop it.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [cmd, pid] = &args[..]
+        && cmd == "--upgrade-service"
+    {
+        linuxidm::install_interrupt_handler()?;
+        let pid = pid.to_str().ok_or("Invalid service PID")?.parse()?;
+        tauri::async_runtime::block_on(daemon::upgrade(&state_dir()?, pid))?;
+        return Ok(());
+    }
     if let [cmd, flag, count] = &args[..]
         && cmd == "daemon"
         && flag == "--jobs"
@@ -162,7 +218,30 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![snapshot, control, choose_folder])
+        .manage(Handover::default())
+        .manage(preferences::CloseToTray::default())
+        .setup(|app| {
+            let prefs = DownloadManager::open(&state_dir()?)?.preferences()?;
+            if let Err(error) = preferences::set_tray(app.handle(), prefs.tray) {
+                eprintln!("Could not enable tray. {error}");
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && preferences::hide_on_close(window.app_handle())
+                && window.hide().is_ok()
+            {
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            control,
+            choose_folder,
+            preferences::settings,
+            preferences::save_settings
+        ])
         .run(tauri::generate_context!())?;
     Ok(())
 }

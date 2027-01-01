@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -33,6 +33,9 @@ const MAX_REPLY: u64 = 32 * 1024 * 1024;
 pub enum Request {
     Status,
     Stop,
+    Configure {
+        preferences: crate::Preferences,
+    },
     Add {
         url: String,
         #[serde(with = "crate::wire_path")]
@@ -58,13 +61,29 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "result")]
 pub enum Reply {
-    Status { pid: u32, jobs: usize },
-    Added { id: i64 },
-    Saved { id: i64, bytes: u64 },
-    Jobs { jobs: Vec<Job> },
-    Errors { errors: Vec<(i64, String)> },
+    Status {
+        pid: u32,
+        jobs: usize,
+        #[serde(default)]
+        supports_preferences: bool,
+    },
+    Added {
+        id: i64,
+    },
+    Saved {
+        id: i64,
+        bytes: u64,
+    },
+    Jobs {
+        jobs: Vec<Job>,
+    },
+    Errors {
+        errors: Vec<(i64, String)>,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 fn invalid(message: impl Into<String>) -> ManagerError {
@@ -97,6 +116,7 @@ impl Request {
                     errors: manager.errors(id)?,
                 });
             }
+            Self::Configure { preferences } => manager.save_preferences(&preferences)?,
             Self::Pause { id } => manager.pause(id)?,
             Self::Cancel { id } => manager.cancel(id)?,
             Self::Resume { id } => manager.requeue(id)?,
@@ -125,22 +145,27 @@ fn private_dir(dir: &Path) -> Result<()> {
 // Hold this for the lifetime of either kind of CLI queue runner so that
 // racing "run" and "start" cannot accidentally double the requested limit.
 pub fn queue_lock(dir: &Path) -> Result<File> {
+    try_lock(&dir.join("daemon.lock"))?
+        .ok_or_else(|| invalid("another queue runner or daemon is already running"))
+}
+
+fn try_lock(path: &Path) -> Result<Option<File>> {
     let lock = File::options()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join("daemon.lock"))?;
+        .open(path)?;
     // SAFETY: lock owns this descriptor until after the socket is removed.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = io::Error::last_os_error();
         if e.kind() == ErrorKind::WouldBlock {
-            return Err(invalid("another queue runner or daemon is already running"));
+            return Ok(None);
         }
         return Err(e.into());
     }
 
-    Ok(lock)
+    Ok(Some(lock))
 }
 
 fn prepare_dir(dir: &Path) -> Result<()> {
@@ -208,11 +233,7 @@ async fn send_reply(stream: &mut UnixStream, reply: Reply) -> io::Result<()> {
     stream.write_all(&bytes).await
 }
 
-async fn handle(
-    mut stream: UnixStream,
-    manager: &DownloadManager,
-    limit: usize,
-) -> Option<UnixStream> {
+async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<UnixStream> {
     let request = read_frame(&mut stream, MAX_REQUEST)
         .await
         .ok()
@@ -221,7 +242,8 @@ async fn handle(
         Some(Request::Stop) => return Some(stream),
         Some(Request::Status) => Reply::Status {
             pid: std::process::id(),
-            jobs: limit,
+            jobs: manager.job_limit(),
+            supports_preferences: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -237,7 +259,6 @@ async fn handle(
 async fn serve(
     listener: &UnixListener,
     manager: &DownloadManager,
-    limit: usize,
     stopping: &mut Option<UnixStream>,
 ) -> Result<()> {
     let mut clients = FuturesUnordered::new();
@@ -246,7 +267,7 @@ async fn serve(
             accepted = listener.accept(), if clients.len() < 32 => {
                 let (stream, _) = accepted?;
                 if stream.peer_cred().is_ok_and(|cred| cred.uid() == uid()) {
-                    clients.push(timeout(Duration::from_secs(6), handle(stream, manager, limit)));
+                    clients.push(timeout(Duration::from_secs(6), handle(stream, manager)));
                 }
             }
             ready = clients.next(), if !clients.is_empty() => {
@@ -264,10 +285,7 @@ pub async fn run(dir: &Path, limit: usize) -> Result<()> {
     let manager = DownloadManager::open(dir)?;
     let mut stopping = None;
     let result = manager
-        .run_until(
-            limit,
-            serve(&endpoint.listener, &manager, limit, &mut stopping),
-        )
+        .run_until(limit, serve(&endpoint.listener, &manager, &mut stopping))
         .await;
     drop(endpoint);
     // A successful stop acknowledges durable checkpoints and a released lock.
@@ -286,6 +304,11 @@ pub async fn run(dir: &Path, limit: usize) -> Result<()> {
 // Fall back to foreground behavior only when no daemon was contacted.
 // Replaying a request after losing its reply could run it twice.
 pub async fn call(dir: &Path, request: &Request) -> Result<Option<Reply>> {
+    call_peer(dir, request, None).await
+}
+
+// During handover never send Stop to a different service that won the socket.
+async fn call_peer(dir: &Path, request: &Request, expected: Option<u32>) -> Result<Option<Reply>> {
     let path = dir.join(SOCKET);
     if !path.try_exists()? {
         return Ok(None);
@@ -299,8 +322,12 @@ pub async fn call(dir: &Path, request: &Request) -> Result<Option<Reply>> {
             }
             Err(e) => return Err(e.into()),
         };
-        if stream.peer_cred()?.uid() != uid() {
+        let peer = stream.peer_cred()?;
+        if peer.uid() != uid() {
             return Err(invalid("unexpected daemon owner"));
+        }
+        if expected.is_some_and(|pid| peer.pid() != Some(pid as i32)) {
+            return Ok(None);
         }
         let mut bytes = serde_json::to_vec(request).map_err(io::Error::other)?;
         bytes.push(b'\n');
@@ -332,9 +359,30 @@ pub async fn start(dir: &Path, limit: usize) -> Result<()> {
     prepare_dir(dir)?;
     drop(queue_lock(dir)?);
     drop(DownloadManager::open(dir)?);
+    let mut child = detached(&["daemon", "--jobs", &limit.to_string()])?;
+    for _ in 0..150 {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "daemon exited with {status}. Run linuxidm daemon for diagnostics"
+            ))
+            .into());
+        }
+        if let Some(Reply::Status { pid, jobs, .. }) = call(dir, &Request::Status).await? {
+            if pid == child.id() {
+                println!("Daemon started (PID {pid}, up to {jobs} active jobs)");
+                return Ok(());
+            }
+            return Err(invalid("another daemon already running"));
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    Err(io::Error::other("daemon did not become ready. Check linuxidm status").into())
+}
+
+fn detached(args: &[&str]) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["daemon", "--jobs", &limit.to_string()])
+        .args(args)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -348,22 +396,99 @@ pub async fn start(dir: &Path, limit: usize) -> Result<()> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
-    for _ in 0..150 {
-        if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "daemon exited with {status}. Run linuxidm daemon for diagnostics"
-            ))
-            .into());
-        }
-        if let Some(Reply::Status { pid, jobs }) = call(dir, &Request::Status).await? {
-            if pid == child.id() {
-                println!("Daemon started (PID {pid}, up to {jobs} active jobs)");
-                return Ok(());
-            }
-            return Err(invalid("another daemon already running"));
-        }
-        sleep(Duration::from_millis(40)).await;
+    Ok(command.spawn()?)
+}
+
+/// Launch the replacement before stopping anything. It can wait for the queue
+/// to drain even if the user closes the window in the meantime.
+pub fn prepare_upgrade(pid: u32) -> Result<Child> {
+    detached(&["--upgrade-service", &pid.to_string()])
+}
+
+fn managed_by_systemd(pid: u32) -> io::Result<bool> {
+    let groups = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    Ok(groups
+        .lines()
+        .any(|line| line.split('/').any(|group| group == "linuxidm.service")))
+}
+
+async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
+    Ok(match call_peer(dir, &Request::Status, Some(pid)).await? {
+        Some(Reply::Status {
+            pid: actual,
+            jobs,
+            supports_preferences: false,
+        }) if actual == pid => Some(jobs),
+        _ => None,
+    })
+}
+
+/// Only replace a live, incompatible worker. A user stop or another client
+/// winning the upgrade makes this process exit without starting a new queue.
+pub async fn upgrade(dir: &Path, pid: u32) -> Result<()> {
+    private_dir(dir)?;
+    let Some(guard) = try_lock(&dir.join("upgrade.lock"))? else {
+        return Ok(());
+    };
+    if legacy_limit(dir, pid).await?.is_none() {
+        return Ok(());
     }
-    Err(io::Error::other("daemon did not become ready. Check linuxidm status").into())
+    let systemd = managed_by_systemd(pid)?;
+    let manager = DownloadManager::open(dir)?;
+    loop {
+        crate::interrupt::check()?;
+        let Some(Reply::Jobs { jobs }) = call_peer(dir, &Request::List, Some(pid)).await? else {
+            return Ok(());
+        };
+        if !jobs.iter().any(|job| {
+            matches!(
+                job.status,
+                crate::Status::Queued
+                    | crate::Status::Running
+                    | crate::Status::Pausing
+                    | crate::Status::Cancelling
+            )
+        }) {
+            break;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    let Some(previous_limit) = legacy_limit(dir, pid).await? else {
+        return Ok(());
+    };
+    if systemd {
+        // Never take ownership away from the user service. Restart only when
+        // its installed executable has been replaced, avoiding restart loops.
+        let exe = fs::read_link(format!("/proc/{pid}/exe"))?;
+        use std::os::unix::ffi::OsStrExt;
+        let installed = exe
+            .as_os_str()
+            .as_bytes()
+            .strip_suffix(b" (deleted)")
+            .map(std::ffi::OsStr::from_bytes)
+            .and_then(|path| fs::metadata(path).ok());
+        if !installed.is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+            return Err(invalid("The systemd executable still needs updating"));
+        }
+        let status = Command::new("systemctl")
+            .args(["--user", "try-restart", "linuxidm.service"])
+            .status()?;
+        if !status.success() {
+            return Err(invalid("systemd could not update LinuxIDM"));
+        }
+        return Ok(());
+    }
+    // Retain an explicit --jobs override unless settings were saved while waiting.
+    let limit = manager
+        .saved_preferences()?
+        .map_or(previous_limit, |p| p.jobs);
+    drop(manager);
+    if !matches!(
+        call_peer(dir, &Request::Stop, Some(pid)).await?,
+        Some(Reply::Ok)
+    ) {
+        return Ok(());
+    }
+    drop(guard);
+    run(dir, limit).await
 }

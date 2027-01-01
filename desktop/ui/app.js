@@ -59,8 +59,8 @@ const types = [
   ['Other', 'other', '#a7afbc', ''],
 ]
 const states = {
-  Running: ['Downloading', 'download', 'var(--mint)'],
-  Completed: ['Completed', 'check', 'var(--mint)'],
+  Running: ['Downloading', 'download', 'var(--accent)'],
+  Completed: ['Completed', 'check', 'var(--accent)'],
   Paused: ['Paused', 'pause', 'var(--peach)'],
   Failed: ['Failed', 'error', 'var(--red)'],
   Queued: ['Queued', 'clock'],
@@ -71,10 +71,14 @@ const states = {
 const search = $('input[type=search]')
 const info = $('#info')
 const add = $('#add')
+const prefs = $('#preferences')
+let config = { directory: null, connections: 1 }
+
 const filters = [...library, ...types]
 let selected = library[0],
   jobs = [],
   online = false,
+  upgrade = null,
   limit = 2,
   directory = ''
 let fetching = false,
@@ -119,6 +123,15 @@ function format(bytes, speed = false) {
     ['B', 'KB', 'MB', 'GB', 'TB'][unit] +
     (speed ? '/s' : '')
   )
+}
+function elapsed(ms) {
+  if (ms == null) return 'Unavailable'
+  if (ms < 1000) return ms + ' ms'
+  const seconds = Math.floor(ms / 1000)
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map((v, i) => (v || i === 2 ? v + ['h', 'm', 's'][i] : ''))
+    .filter(Boolean)
+    .join(' ')
 }
 function timeLeft(j, rate) {
   if (!(rate && j.size && j.size > j.bytes)) return '—'
@@ -193,7 +206,9 @@ function makeRow(job) {
     file.title = pathOf(j)
     file.querySelector('.name').textContent = nameOf(j)
     file.querySelector('small').textContent =
-      j.status === 'Completed' ? format(j.bytes) : format(j.bytes) + ' / ' + format(j.size)
+      j.status === 'Completed'
+        ? format(j.bytes) + (j.elapsed_ms == null ? '' : ' · ' + elapsed(j.elapsed_ms))
+        : format(j.bytes) + ' / ' + format(j.size)
     progress.style.setProperty('--tone', tone || 'var(--muted)')
     const partial = running || j.status === 'Paused'
     progress.innerHTML =
@@ -239,7 +254,12 @@ function render() {
   }
   $('#service').classList.toggle('online', online)
   $('#service span').textContent = online ? 'Service running' : 'Service stopped'
-  $('#offline').hidden = online
+  $('#offline').hidden = online && !upgrade
+  $('#offline span').textContent =
+    upgrade === 'pending'
+      ? 'The service will update automatically when the queue is idle. Downloads can continue.'
+      : upgrade || 'The background service is stopped. New downloads will wait in the queue.'
+  $('#start').hidden = online
   $('#heading').textContent = selected[0]
   const query = search.value.toLowerCase().trim()
   const filtered = jobs.filter((j) => matches(j, selected) && nameOf(j).toLowerCase().includes(query))
@@ -298,6 +318,7 @@ async function refresh() {
     if (seq !== revision) return
     jobs = data.jobs
     online = data.online
+    upgrade = data.upgrade || null
     limit = data.limit
     directory = data.directory
     lastFailure = null
@@ -380,6 +401,9 @@ function details(id) {
   describe('Source', job.source)
   describe('Location', pathOf(job))
   describe('Size', format(job.bytes) + ' / ' + format(job.size))
+  describe('Active time', elapsed(job.elapsed_ms))
+  if (job.status === 'Completed' && job.finished_at)
+    describe('Finished', new Date(job.finished_at * 1000).toLocaleString())
   describe('Connections', job.connections)
   describe('Priority', job.priority)
   describe('Added', new Date(job.created_at * 1000).toLocaleString())
@@ -397,9 +421,10 @@ function details(id) {
   action('Open folder', '', () => mutate({ cmd: 'folder', id }))
 }
 function newDownload() {
-  if (add.open || info.open) return
+  if (add.open || info.open || prefs.open) return
   $('#form').reset()
-  $('#folder').value = directory
+  $('#folder').value = config.directory || directory
+  $('#connections').value = config.connections
   $('#add .message').hidden = true
   $('#notice').textContent = online
     ? ''
@@ -437,23 +462,96 @@ $('#form').onsubmit = (e) => {
     priority: Number($('#priority').value),
   })
 }
-for (const dialog of [add, info]) {
+for (const dialog of [add, info, prefs]) {
   const msg = document.createElement('p')
   msg.className = 'message danger'
   msg.hidden = true
   dialog.querySelector('footer').before(msg)
   dialog.querySelectorAll('.close').forEach((b) => (b.onclick = () => dialog.close()))
 }
-$('#browse').onclick = async () => {
-  const button = $('#browse')
-  button.disabled = true
+for (const [picker, field] of [
+  ['#browse', '#folder'],
+  ['#pick-default', '#default-folder'],
+]) {
+  const button = $(picker)
+  button.onclick = async () => {
+    button.disabled = true
+    try {
+      const folder = await invoke('choose_folder')
+      if (folder && button.closest('dialog').open) $(field).value = folder
+    } catch (e) {
+      notify(e)
+    } finally {
+      button.disabled = false
+    }
+  }
+}
+
+function applyAppearance({ light, accent }) {
+  document.documentElement.classList.toggle('light', light)
+  document.documentElement.dataset.accent = accent || 'mint'
+}
+function chosenAppearance() {
+  return { light: $('#light').checked, accent: $('#palette input:checked').value }
+}
+function applyPreferences(value) {
+  config = value.preferences
+  applyAppearance(config)
+}
+$('#palette').onchange = $('#light').onchange = () => applyAppearance(chosenAppearance())
+prefs.onclose = () => applyAppearance(config)
+async function loadPreferences(show = false) {
   try {
-    const folder = await invoke('choose_folder')
-    if (folder && add.open) $('#folder').value = folder
+    const value = await invoke('settings')
+    applyPreferences(value)
+    if (!show || document.querySelector('dialog[open]')) return
+    $('#default-folder').value = config.directory || directory
+    $('#default-connections').value = config.connections
+    // On first save, preserve the running service's --jobs override.
+    $('#job-limit').value = !value.saved && online ? limit : config.jobs
+    $('#speed-limit').value = config.speed_kbps
+    $('#startup').checked = value.startup
+    for (const radio of document.querySelectorAll('#palette input'))
+      radio.checked = radio.value === (config.accent || 'mint')
+    for (const key of ['light', 'notifications', 'tray']) $('#' + key).checked = config[key]
+    $('#preferences .message').hidden = true
+    prefs.showModal()
+  } catch (e) {
+    notify(e)
+  }
+}
+$('#settings').onclick = () => loadPreferences(true)
+$('#preferences-form').onsubmit = async (event) => {
+  event.preventDefault()
+  const save = $('#save-settings')
+  if (save.disabled) return
+  const value = {
+    startup: $('#startup').checked,
+    preferences: {
+      directory: $('#default-folder').value.trim(),
+      connections: Number($('#default-connections').value),
+      jobs: Number($('#job-limit').value),
+      speed_kbps: Number($('#speed-limit').value),
+      notifications: $('#notifications').checked,
+      tray: $('#tray').checked,
+      ...chosenAppearance(),
+    },
+  }
+  save.disabled = true
+  try {
+    await invoke('save_settings', { value })
+    applyPreferences(value)
+    prefs.close()
+    notify(
+      upgrade === 'pending'
+        ? 'Preferences saved. Service settings will apply when the queue is idle.'
+        : 'Preferences saved',
+    )
+    refresh()
   } catch (e) {
     notify(e)
   } finally {
-    button.disabled = false
+    save.disabled = false
   }
 }
 $('#new').onclick = newDownload
@@ -462,7 +560,11 @@ $('#start').onclick = () => mutate({ cmd: 'start' })
 $('#sort').onchange = render
 search.oninput = render
 document.onkeydown = (e) => {
-  if (add.open || info.open || !e.ctrlKey) return
+  if (add.open || info.open || prefs.open || !e.ctrlKey) return
+  if (e.key === ',') {
+    e.preventDefault()
+    loadPreferences(true)
+  }
   if (e.key === 'k') {
     e.preventDefault()
     search.focus()
@@ -472,5 +574,6 @@ document.onkeydown = (e) => {
     newDownload()
   }
 }
+loadPreferences()
 refresh()
 setInterval(refresh, 1000)
