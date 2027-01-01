@@ -2,5 +2,13 @@
 *.part
 *.part.json
 
+# Downloads created by the CLI examples and manual tests
+/engine/example.html
+/engine/background.html
+/engine/first.html
+/engine/second.html
+/engine/parallel.bin
+/engine/test.bin
+
 /desktop/target/
 /desktop/gen/
