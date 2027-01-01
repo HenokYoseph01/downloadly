@@ -104,6 +104,28 @@ impl DownloadManager {
         verifying: impl FnMut(u64, u64),
         progress: impl FnMut(u64, Option<u64>, u64, bool),
     ) -> Result<u64> {
+        let claim = self.verify_url(id, replacement, verifying, false).await?;
+        self.execute(claim, progress, &Cell::new(false)).await
+    }
+
+    /// Desktop replacements go back to the scheduler after verification.
+    pub async fn refresh_queued(
+        &self,
+        id: i64,
+        replacement: &str,
+        verifying: impl FnMut(u64, u64),
+    ) -> Result<()> {
+        drop(self.verify_url(id, replacement, verifying, true).await?);
+        self.requeue(id)
+    }
+
+    async fn verify_url(
+        &self,
+        id: i64,
+        replacement: &str,
+        verifying: impl FnMut(u64, u64),
+        queued: bool,
+    ) -> Result<Claim> {
         let url = reqwest::Url::parse(replacement)
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -116,6 +138,12 @@ impl DownloadManager {
                 "supply a different download URL".into(),
             ));
         }
+        // A failed request may have received no bytes at all. With nothing
+        // on disk, a desktop replacement can start fresh without verification.
+        if queued && claim.bytes == 0 && crate::partial::Partial::absent(&claim.output)? {
+            self.store.replace_url(&mut claim, &url, true, || Ok(()))?;
+            return Ok(claim);
+        }
         {
             let mut part = crate::partial::Partial::existing(&old, &claim.output)?;
             let verified = LIMITER
@@ -124,7 +152,7 @@ impl DownloadManager {
                     crate::downloader::verify(&part, &url, verifying),
                 )
                 .await?;
-            self.store.replace_url(&mut claim, &url, || {
+            self.store.replace_url(&mut claim, &url, queued, || {
                 part.stage_refresh(&url, &verified.target, verified.etag, verified.size)
             })?;
             // The dual identity is safe to leave in place if compaction fails.
@@ -132,7 +160,35 @@ impl DownloadManager {
                 eprintln!("Could not compact refresh metadata: {error}");
             }
         }
-        self.execute(claim, progress, &Cell::new(false)).await
+        Ok(claim)
+    }
+
+    pub fn manage(&self, ids: &[i64], action: crate::BulkAction) -> Result<usize> {
+        self.store.manage(ids, action)
+    }
+
+    pub fn edit(&self, id: i64, connections: usize, priority: i32) -> Result<()> {
+        self.store.edit(id, connections, priority)
+    }
+
+    pub fn restart(&self, id: i64) -> Result<()> {
+        self.store.restart(id)
+    }
+
+    pub fn link(&self, id: i64) -> Result<String> {
+        self.store.link(id)
+    }
+
+    pub fn enqueue_batch(
+        &self,
+        folder: &Path,
+        entries: &[(String, String)],
+        connections: usize,
+        priority: i32,
+        rename: bool,
+    ) -> Result<usize> {
+        self.store
+            .enqueue_batch(folder, entries, connections, priority, rename)
     }
 
     pub async fn resume(

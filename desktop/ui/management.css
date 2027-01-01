@@ -1,0 +1,153 @@
+#queue-actions,
+.link-options {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#queue-actions {
+  margin-left: auto;
+  border-right: 1px solid var(--border);
+  padding-right: 10px;
+}
+#queue-actions button,
+.link-options button {
+  padding: 7px 9px;
+  gap: 6px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--muted);
+}
+#queue-actions svg,
+#job-menu svg {
+  width: 16px;
+  height: 16px;
+}
+#queue-actions button:hover:not(:disabled),
+.link-options button:hover,
+.link-options button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--tint);
+}
+#queue-actions .danger:not(:disabled),
+#job-menu .danger {
+  color: var(--red);
+}
+.tools .sort {
+  margin-left: 0;
+}
+.row {
+  position: relative;
+  padding-left: 49px;
+}
+.select-job,
+#add .rename-option input {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+.select-job {
+  position: absolute;
+  left: 17px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.item.selected,
+.item.selected:hover {
+  background: var(--tint);
+}
+#job-menu {
+  position: fixed;
+  z-index: 5;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 38px #0004;
+  width: 232px;
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  background: var(--panel);
+}
+#job-menu button {
+  background: none;
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  padding: 9px 12px;
+  gap: 11px;
+  font-size: 13px;
+  font-weight: 500;
+}
+#job-menu button:hover,
+#job-menu button:focus-visible {
+  background: var(--tint);
+  outline: none;
+}
+#job-menu hr {
+  border: 0;
+  height: 1px;
+  margin: 4px 7px;
+  background: var(--border);
+}
+#details p {
+  margin-top: 12px;
+  line-height: 1.55;
+}
+#info footer {
+  flex-wrap: wrap;
+}
+#add .rename-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+#paste {
+  margin-left: auto;
+  color: var(--accent);
+}
+#add textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  color: var(--bright);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 7px;
+  padding: 10px;
+  font:
+    13px/1.6 Inter,
+    sans-serif;
+}
+@media (max-width: 1120px) {
+  #queue-actions button span:last-child:not([data-icon]) {
+    display: none;
+  }
+}
+@media (max-width: 930px) {
+  .tools {
+    gap: 5px;
+  }
+  #queue-actions {
+    padding-right: 4px;
+    gap: 0;
+  }
+  #queue-actions button {
+    padding-inline: 7px;
+  }
+  .tools .sort {
+    padding-inline: 4px;
+  }
+  #order {
+    display: none;
+  }
+  .row {
+    padding-left: 40px;
+  }
+  .select-job {
+    left: 12px;
+  }
+}

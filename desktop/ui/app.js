@@ -1,6 +1,12 @@
 'use strict'
 const $ = (selector) => document.querySelector(selector)
 const shapes = {
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
+  links: 'M8 6h13M8 12h13M8 18h13M3 6h.3M3 12h.3M3 18h.3',
+  copy: 'M8 8h12v13H8zM4 16V3h12',
+  open: 'M14 3h7v7M21 3 11 13M10 5H4v15h15v-6',
+  edit: 'M4 16 17 3l4 4-13 13-5 1zM14 6l4 4',
+  info: 'M12 11v6m0-10v.1M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   all: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
   pause: 'M9 8v8m6-8v8M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
@@ -194,9 +200,33 @@ function makeRow(job) {
     '</button></div>'
   const [file, progress, speed, eta, actions] = row.children
   const [quick, more] = actions.children
-  file.onclick = more.onclick = () => details(job.id)
+  file.onclick = () => details(job.id)
+  const check = document.createElement('input')
+  check.className = 'select-job'
+  check.type = 'checkbox'
+  check.setAttribute('aria-label', 'Select ' + nameOf(job))
+  check.onchange = () => {
+    if (check.checked) selection.add(job.id)
+    else selection.delete(job.id)
+    render()
+  }
+  row.append(check)
+  more.setAttribute('aria-haspopup', 'menu')
+  more.setAttribute('aria-label', 'Actions for ' + nameOf(job))
+  more.onclick = () => {
+    const box = more.getBoundingClientRect()
+    showMenu(job.id, box.right, box.bottom, more)
+  }
+  row.oncontextmenu = (e) => {
+    e.preventDefault()
+    showMenu(job.id, e.clientX, e.clientY, more)
+  }
   row.update = (j) => {
-    const [label, glyph, tone] = states[j.status]
+    check.checked = selection.has(j.id)
+    row.classList.toggle('selected', check.checked)
+    const [label, glyph, tone] = verifying.has(j.id)
+      ? ['Verifying…', 'retry', 'var(--accent)']
+      : states[j.status]
     const [, kind, color] = typeOf(j)
     const pct = j.size ? Math.min(100, (100 * j.bytes) / j.size) : null
     const running = j.status === 'Running'
@@ -234,7 +264,7 @@ function makeRow(job) {
       Failed: ['resume', 'retry', 'Retry'],
       Completed: ['folder', 'folder', 'Open folder'],
     }[j.status]
-    quick.hidden = !action
+    quick.hidden = !action || verifying.has(j.id)
     if (action) {
       quick.innerHTML = icon(action[1])
       quick.title = action[2]
@@ -274,7 +304,7 @@ function render() {
       priority: (a, b) => b.priority - a.priority || a.id - b.id,
     }[sort.value],
   )
-  $('#count').textContent = filtered.length
+  updateSelection(filtered)
   $('#empty').hidden = filtered.length > 0
   $('.head').hidden = !filtered.length
   if (!filtered.length) {
@@ -334,15 +364,16 @@ async function refresh() {
     if (seq !== revision) refresh()
   }
 }
-async function mutate(request) {
+async function mutate(request, command = 'control') {
   if (changing) return
   revision++
   changing = true
   document.querySelectorAll('dialog button, #start').forEach((b) => (b.disabled = true))
   try {
-    const message = await invoke('control', { request })
+    const message = await invoke(command, { request })
     for (const modal of [add, info]) if (modal.open) modal.close()
-    if (request.cmd === 'add') choose(library[0])
+    if (request.cmd === 'import') choose(library[0])
+    if (request.cmd === 'bulk') selection.clear()
     if (message) notify(message)
   } catch (e) {
     notify(e)
@@ -408,28 +439,21 @@ function details(id) {
   describe('Priority', job.priority)
   describe('Added', new Date(job.created_at * 1000).toLocaleString())
   if (job.error) describe('Error', job.error)
-  if (['Paused', 'Queued', 'Running', 'Failed', 'Pausing'].includes(job.status)) {
-    action('Cancel download', 'danger', () => {
-      modal('Cancel download?')
-      paragraph(
-        'This permanently cancels “' + nameOf(job) + '”. Any resumable partial files will stay on disk.',
-      )
-      action('Go back', '', () => details(id))
-      action('Cancel download', 'danger', () => mutate({ cmd: 'cancel', id }))
-    })
-  }
+  if (cancellable(job)) action('Cancel download', 'danger', () => confirmCancel(job))
+  if (job.status === 'Completed') action('Open file', 'primary', () => manage({ cmd: 'open', id }))
   action('Open folder', '', () => mutate({ cmd: 'folder', id }))
 }
 function newDownload() {
   if (add.open || info.open || prefs.open) return
   $('#form').reset()
+  linkMode(false)
+  suggested = ''
   $('#folder').value = config.directory || directory
   $('#connections').value = config.connections
   $('#add .message').hidden = true
   $('#notice').textContent = online
     ? ''
     : 'The service is stopped. Your file will wait in the queue until you start it.'
-  $('#submit').textContent = online ? 'Start download' : 'Add to queue'
   add.showModal()
 }
 let suggested = ''
@@ -437,30 +461,11 @@ $('#url').oninput = () => {
   const file = $('#filename')
   if (file.value && file.value !== suggested) return
   try {
-    const url = new URL($('#url').value)
-    suggested =
-      decodeURIComponent(url.pathname.split('/').at(-1)).replace(/[\/\\\x00-\x1f]/g, '_') || 'download'
+    suggested = linkName($('#url').value)
     file.value = suggested
   } catch {
     file.value = ''
   }
-}
-$('#form').onsubmit = (e) => {
-  e.preventDefault()
-  const filename = $('#filename').value.trim()
-  const folder = $('#folder').value.trim()
-  const url = $('#url').value.trim()
-  if (!/^https?:\/\//i.test(url)) return notify('Use an HTTP or HTTPS link.')
-  if (!folder.startsWith('/')) return notify('Enter an absolute folder path.')
-  if (!filename || ['.', '..'].includes(filename) || filename.includes('/'))
-    return notify('Enter a single file name.')
-  mutate({
-    cmd: 'add',
-    url,
-    output: folder.replace(/\/+$/, '') + '/' + filename,
-    connections: Number($('#connections').value),
-    priority: Number($('#priority').value),
-  })
 }
 for (const dialog of [add, info, prefs]) {
   const msg = document.createElement('p')
@@ -561,6 +566,11 @@ $('#sort').onchange = render
 search.oninput = render
 document.onkeydown = (e) => {
   if (add.open || info.open || prefs.open || !e.ctrlKey) return
+  if (e.key === 'a' && !e.target.matches('input,textarea')) {
+    e.preventDefault()
+    $('#select-all').checked = true
+    $('#select-all').onchange()
+  }
   if (e.key === ',') {
     e.preventDefault()
     loadPreferences(true)
@@ -574,6 +584,3 @@ document.onkeydown = (e) => {
     newDownload()
   }
 }
-loadPreferences()
-refresh()
-setInterval(refresh, 1000)

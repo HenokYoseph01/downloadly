@@ -367,3 +367,5 @@ fn full_response_after_verification_cannot_truncate_saved_data() {
 
 #[path = "manager/daemon.rs"]
 mod daemon;
+#[path = "manager/management.rs"]
+mod management;

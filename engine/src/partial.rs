@@ -51,6 +51,19 @@ pub struct Partial {
 }
 
 impl Partial {
+    pub(crate) fn absent(output: &Path) -> io::Result<bool> {
+        for suffix in ["", ".part", ".part.json"] {
+            let mut candidate = output.as_os_str().to_owned();
+            candidate.push(suffix);
+            match std::fs::symlink_metadata(candidate) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
     pub fn open(url: &Url, output: &Path) -> io::Result<Self> {
         Self::open_inner(url, output, true)
     }
@@ -179,6 +192,12 @@ impl Partial {
 
     pub fn offset(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    pub(crate) fn reset_for_restart(&mut self, source: &Url) -> io::Result<()> {
+        // Explicitly confirmed by the user, even for a verified replacement.
+        self.saved = None;
+        self.restart(source, None, None)
     }
 
     pub fn restart(

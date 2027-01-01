@@ -1,3 +1,4 @@
+mod management;
 mod preferences;
 use linuxidm::daemon::{self, Reply, Request, state_dir};
 use linuxidm::{DownloadManager, Job, ManagerError, Result};
@@ -239,6 +240,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             snapshot,
             control,
             choose_folder,
+            management::manage,
+            management::copy_link,
+            management::paste_links,
             preferences::settings,
             preferences::save_settings
         ])

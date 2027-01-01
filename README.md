@@ -15,7 +15,7 @@ On Ubuntu 24.04, use stable Rust from [rustup](https://rustup.rs/) and run
 these commands from the repository root.
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ca-certificates xdg-utils zenity libnotify-bin libayatana-appindicator3-1
+sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ca-certificates xdg-utils libglib2.0-bin zenity libnotify-bin libayatana-appindicator3-1
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
@@ -32,9 +32,37 @@ debug build, launch `./desktop/target/debug/linuxidm-desktop` directly.
 - **Search** (Ctrl+K) filters filenames. The sidebar filters statuses or file
   types. The chart shows up to 60 seconds of speed measurements from this
   window. Speed and time remaining are estimates from recorded byte counts.
-- Use a row's controls to pause, resume or retry. Click the filename or
-  three dots to inspect details, open its folder or cancel the job.
-  For expired URLs, use [the refresh command](#replace-an-expired-url).
+- Click a filename to see properties. Right-click a row or click its
+  three dots to open the actions available for that download.
+
+### Manage downloads
+
+- **Batch** accepts up to 200 direct URLs, one per line. **Paste links**
+  reads the clipboard only on request. Review the list before submitting.
+  A batch uses one folder, priority and connection count. Either all entries
+  join the queue or none do. **Rename duplicates automatically** adds a
+  number before the file extension to avoid an existing file, partial file
+  or reserved destination.
+- Check rows to pause, resume or remove a selection. The header checkbox
+  and Ctrl+A select visible rows. With no selection, **Pause all** applies
+  to running and queued jobs across the library. **Resume all** queues
+  paused jobs only. A stopped service stays stopped.
+- **Edit download** changes priority and connections for queued, paused
+  or failed jobs. **Restart download** asks before discarding partial data
+  and resetting the timer. Use **Resume** or **Retry** to keep progress.
+- **Refresh download URL** checks an updated direct URL for a paused or
+  failed job. Verification [downloads saved ranges again](#replace-an-expired-url).
+  Keep the app running until it finishes. A job with no saved data can
+  start fresh. Success returns the job to the queue.
+- **Copy download URL** can put a private signed link on the clipboard.
+  Completed and cancelled jobs only keep the sanitized source URL.
+- **Open file** uses the default desktop application. Open executables
+  manually from their folder after reviewing them.
+- **Remove from history** removes completed, cancelled or failed entries,
+  their saved links and error records. Files and partial data stay on disk.
+  **Move file to Trash** asks for confirmation, then moves one completed
+  file to the desktop Trash and removes its history entry. If Trash is
+  unavailable, the app leaves the file in place.
 
 ### Active download time
 
@@ -292,7 +320,7 @@ cargo run -- errors 1
 - `pause` stops a queued or running job. Wait for `Paused` before resuming.
   `resume` runs a queued, paused or failed job immediately in that terminal.
 - `cancel` closes a job permanently. It leaves any resumable partial files in
-  place. Completed downloads are never removed by the manager.
+  place. Cancelling never deletes completed files.
 - Ctrl+C stops the foreground runner and pauses active transfers. After a
   worker crash, reopening the manager marks abandoned jobs paused. A file
   without a strong validator must restart at zero.

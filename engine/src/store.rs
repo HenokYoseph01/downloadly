@@ -1,4 +1,6 @@
+mod management;
 use crate::Preferences;
+pub use management::BulkAction;
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -89,6 +91,22 @@ fn public_source(url: &Url) -> Url {
     source
 }
 
+const JOBS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT,
+                source TEXT NOT NULL,
+                output BLOB NOT NULL,
+                connections INTEGER NOT NULL CHECK(connections BETWEEN 1 AND 16),
+                priority INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','pausing','cancelling','paused','completed','failed','cancelled')),
+                bytes INTEGER NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER,
+                size INTEGER,
+                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                finished_at INTEGER,
+                error TEXT
+            );";
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
         fs::DirBuilder::new()
@@ -104,24 +122,14 @@ impl Store {
             .open(&path)?;
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("
+        db.execute_batch(JOBS_SCHEMA)?;
+        // Never reuse a removed ID. A desktop window may still have that ID
+        // selected when another client removes the last history entry.
+        Self::migrate_ids(&db)?;
+        db.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS preferences (
                 id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS jobs (
-                id INTEGER PRIMARY KEY,
-                url TEXT,
-                source TEXT NOT NULL,
-                output BLOB NOT NULL,
-                connections INTEGER NOT NULL CHECK(connections BETWEEN 1 AND 16),
-                priority INTEGER NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('queued','running','pausing','cancelling','paused','completed','failed','cancelled')),
-                bytes INTEGER NOT NULL DEFAULT 0,
-                elapsed_ms INTEGER,
-                size INTEGER,
-                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-                finished_at INTEGER,
-                error TEXT
             );
             CREATE TRIGGER IF NOT EXISTS forget_finished_url
             AFTER UPDATE OF status ON jobs WHEN NEW.status IN ('completed','cancelled')
@@ -135,7 +143,8 @@ impl Store {
                 job_id INTEGER NOT NULL REFERENCES jobs(id),
                 occurred_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 message TEXT NOT NULL
-            );")?;
+            );",
+        )?;
         let store = Store {
             db,
             dir: dir.to_owned(),
@@ -201,14 +210,7 @@ impl Store {
     fn recover(&self) -> Result<()> {
         let tx = self.transaction()?;
         // The immediate transaction serializes first launch by a CLI and GUI.
-        // NULL is intentional: historical queue time is not transfer time.
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='elapsed_ms')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            tx.execute("ALTER TABLE jobs ADD COLUMN elapsed_ms INTEGER", [])?;
-        }
+        Self::ensure_timer(&tx)?;
         let ids = tx
             .prepare("SELECT id FROM jobs WHERE status IN ('running','pausing','cancelling')")?
             .query_map([], |row| row.get::<_, i64>(0))?
@@ -226,6 +228,20 @@ impl Store {
 
     pub fn add(
         &self,
+        url: &str,
+        output: &Path,
+        connections: usize,
+        priority: i32,
+        direct: bool,
+    ) -> Result<i64> {
+        let tx = self.transaction()?;
+        let id = Self::insert(&tx, url, output, connections, priority, direct)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert(
+        tx: &Transaction<'_>,
         url: &str,
         output: &Path,
         connections: usize,
@@ -255,7 +271,6 @@ impl Store {
         }
         let bytes = path.as_os_str().as_bytes();
         let source = public_source(&url);
-        let tx = self.transaction()?;
         let existing = tx
             .query_row(
                 "SELECT id, url, status FROM jobs WHERE output=?1
@@ -279,7 +294,6 @@ impl Store {
                     "UPDATE jobs SET connections=?1 WHERE id=?2",
                     params![connections, id],
                 )?;
-                tx.commit()?;
                 return Ok(id);
             }
             if status != "failed" {
@@ -297,19 +311,18 @@ impl Store {
                 if direct { "paused" } else { "queued" }
             ],
         )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(id)
+        Ok(tx.last_insert_rowid())
     }
 
     pub fn requeue(&self, id: i64) -> Result<()> {
         let tx = self.transaction()?;
         // A foreground refresh holds this lock while verifying a replacement.
-        let _claim = self.lock_job(id, true)?;
+        let claim = self.lock_job(id, true)?;
         tx.execute(
             "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL WHERE id=?1",
             [id],
         )?;
+        drop(claim);
         tx.commit()?;
         Ok(())
     }
@@ -388,17 +401,19 @@ impl Store {
         &self,
         claim: &mut Claim,
         url: &Url,
+        queued: bool,
         stage: impl FnOnce() -> io::Result<()>,
     ) -> Result<()> {
         let tx = self.transaction()?;
         let changed = tx.execute(
-            "UPDATE jobs SET url=?1, source=?2, status='running', error=NULL, finished_at=NULL
+            "UPDATE jobs SET url=?1, source=?2, status=CASE WHEN ?5 THEN 'paused' ELSE 'running' END, error=NULL, finished_at=NULL
             WHERE id=?3 AND url=?4 AND status IN ('paused','failed')",
             params![
                 url.as_str(),
                 public_source(url).as_str(),
                 claim.id,
-                claim.url
+                claim.url,
+                queued
             ],
         )?;
         if changed != 1 {

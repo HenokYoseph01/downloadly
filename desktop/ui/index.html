@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>LinuxIDM</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="management.css" />
     <script src="app.js" defer></script>
+    <script src="management.js" defer></script>
   </head>
   <body>
     <aside>
@@ -73,6 +75,23 @@
       <div class="tools">
         <h3 id="heading">All downloads</h3>
         <span id="count"></span>
+        <div id="queue-actions">
+          <button id="batch" title="Add multiple links">
+            <span data-icon="links"></span><span>Batch</span>
+          </button>
+          <button id="pause-all"><span data-icon="hold"></span><span>Pause all</span></button>
+          <button id="resume-all"><span data-icon="play"></span><span>Resume all</span></button>
+          <button id="remove-selected" class="danger" hidden>
+            <span data-icon="trash"></span><span>Remove</span>
+          </button>
+          <button
+            id="clear-selected"
+            aria-label="Clear selection"
+            title="Clear selection"
+            data-icon="x"
+            hidden
+          ></button>
+        </div>
         <label class="sort"
           ><span data-icon="sort"></span><span id="order">Newest first</span
           ><span data-icon="down"></span>
@@ -87,7 +106,14 @@
       </div>
       <section class="table" aria-label="Downloads">
         <div class="head row">
-          <div>File name</div>
+          <div>
+            <input
+              id="select-all"
+              class="select-job"
+              type="checkbox"
+              aria-label="Select visible downloads"
+            />File name
+          </div>
           <div>Progress</div>
           <div>Speed</div>
           <div>Time left</div>
@@ -102,12 +128,28 @@
         </div>
       </section>
     </main>
+    <div id="job-menu" role="menu" aria-label="Download actions" hidden></div>
     <dialog id="add">
       <form id="form">
         <div class="dialog-title">
           <h3>New download</h3>
           <button class="icon close" type="button" aria-label="Close" data-icon="x"></button>
         </div>
+        <div class="link-options">
+          <button type="button" id="one-link">Single link</button>
+          <button type="button" id="many-links">Batch</button>
+          <button type="button" id="paste" title="Detect direct links in the clipboard">
+            Paste links
+          </button>
+        </div>
+        <label hidden
+          >Download URLs<textarea
+            id="urls"
+            rows="5"
+            placeholder="One HTTP or HTTPS link per line"
+            spellcheck="false"
+          ></textarea>
+        </label>
         <label
           >Download URL<input
             id="url"
@@ -139,6 +181,9 @@
             </select></label
           >
         </div>
+        <label class="rename-option"
+          ><input type="checkbox" id="rename" />Rename duplicates automatically</label
+        >
         <p id="notice"></p>
         <footer>
           <button class="close" type="button">Cancel</button
