@@ -220,7 +220,7 @@ function editDownload(job) {
   )
   paragraph(
     job.video_height != null
-      ? 'FFmpeg manages stream connections.'
+      ? 'LinuxIDM manages video connections.'
       : 'Changes apply on the next attempt. Existing partial files keep their original segment layout.',
   )
   action('Cancel', '', () => info.close())
@@ -263,9 +263,19 @@ function refreshLink(job) {
   input.focus()
 }
 
+function youtubeHost(url) {
+  return ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(url.hostname)
+}
 function linkName(value) {
   const url = new URL(value)
   if (!['http:', 'https:'].includes(url.protocol)) throw Error('Use HTTP or HTTPS links.')
+  if (youtubeHost(url)) {
+    const id =
+      url.pathname.replace(/\/$/, '') === '/watch'
+        ? url.searchParams.get('v')
+        : url.pathname.split('/').filter(Boolean).at(-1)
+    return /^[a-zA-Z0-9_-]{11}$/.test(id || '') ? 'youtube-' + id + '.mkv' : 'youtube.mkv'
+  }
   const name = decodeURIComponent(url.pathname.split('/').at(-1))
     .replace(/[\/\\\x00-\x1f]/g, '_')
     .trim()
@@ -273,7 +283,8 @@ function linkName(value) {
 }
 function isStream(value) {
   try {
-    return /\.(m3u8|mpd)$/i.test(new URL(value).pathname)
+    const url = new URL(value)
+    return youtubeHost(url) || /\.(m3u8|mpd)$/i.test(url.pathname)
   } catch {
     return false
   }
@@ -301,7 +312,7 @@ function updateStream() {
     audio.onchange()
   }
   audio.parentElement.hidden =
-    batch || !/\.(mp4|m4v|mov|mkv|webm|ogv)$/i.test($('#url').value.split(/[?#]/)[0])
+    batch || stream || !/\.(mp4|m4v|mov|mkv|webm|ogv)$/i.test($('#url').value.split(/[?#]/)[0])
   const quality = $('#quality')
   $('#stream-note').hidden = !stream
   $('#connections').disabled = stream
@@ -325,8 +336,13 @@ async function checkQuality(url) {
   submit.disabled = true
   submit.textContent = 'Checking…'
   try {
-    const options = await invoke('video_qualities', { url })
+    const { options, title } = await invoke('video_qualities', { url })
     if (revision !== streamRevision || !add.open) return
+    const file = $('#filename')
+    if (title && (!file.value || file.value === suggested)) {
+      suggested = title + '.mkv'
+      file.value = suggested
+    }
     quality.replaceChildren(
       ...options.map(
         ({ height, bytes }) =>
@@ -337,7 +353,6 @@ async function checkQuality(url) {
       ),
     )
     quality.onchange = () => {
-      const file = $('#filename')
       const previous = file.value
       const extension = quality.value === '0' ? '.mka' : '.mkv'
       file.value = previous.replace(/\.mk[av]$/i, '') + extension

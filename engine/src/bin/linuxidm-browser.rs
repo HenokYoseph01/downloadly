@@ -19,14 +19,17 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
 enum Message {
     Status {},
+    Appearance {},
     Probe {
         url: String,
     },
     Audio {
         url: String,
+        title: Option<String>,
     },
     Video {
         url: String,
+        title: Option<String>,
         height: u32,
     },
     Add {
@@ -107,7 +110,11 @@ fn downloads() -> Option<PathBuf> {
 
 async fn handle(dir: &Path, message: Message) -> Result<Value> {
     let unavailable = "Could not reach LinuxIDM. Check the desktop queue.";
-    let (url, automatic, height) = match message {
+    let (url, automatic, height, title) = match message {
+        Message::Appearance {} => {
+            let prefs = linuxidm::Preferences::read_only(dir).map_err(|_| unavailable)?;
+            return Ok(json!({"ok":true,"accent":prefs.accent,"light":prefs.light}));
+        }
         Message::Status {} => {
             let online = matches!(
                 daemon::call(dir, &Request::Status)
@@ -121,24 +128,33 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
                 .auto_start;
             return Ok(json!({"ok": true, "online": online,"autoStart":auto_start}));
         }
-        Message::Add { url, automatic } => (url, automatic, None),
+        Message::Add { url, automatic } => (url, automatic, None, None),
         Message::Probe { url } => {
             let (url, _) = link(&url)?;
-            return Ok(match linuxidm::video::qualities(url.as_str()).await {
-                Ok(options) => {
-                    json!({"ok":true,"options":options,"heights":options.iter().filter(|q|q.height>0).map(|q|q.height).collect::<Vec<_>>()})
+            return Ok(match linuxidm::video::details(url.as_str()).await {
+                Ok(linuxidm::video::VideoDetails { title, options }) => {
+                    json!({"ok":true,"title":title,"options":options,"heights":options.iter().filter(|q|q.height>0).map(|q|q.height).collect::<Vec<_>>()})
                 }
                 Err(error) => json!({"ok":false,"error":error.to_string()}),
             });
         }
-        Message::Audio { url } => (url, false, Some(0)),
-        Message::Video { url: _, height: 0 } => {
+        Message::Audio { url, title } => (url, false, Some(0), title),
+        Message::Video { height: 0, .. } => {
             return Err("Select a video resolution.");
         }
-        Message::Video { url, height } => (url, false, Some(height)),
+        Message::Video { url, height, title } => (url, false, Some(height), title),
     };
     let (url, mut name) = link(&url)?;
-    if let Some(height) = height {
+    let youtube = linuxidm::video::youtube_id(&url);
+    if let Some(id) = &youtube {
+        let height = height.ok_or("Open the YouTube video and choose Find videos in LinuxIDM.")?;
+        let stem = title
+            .as_deref()
+            .and_then(linuxidm::video::title_stem)
+            .unwrap_or_else(|| format!("youtube-{id}"));
+        let extension = if height == 0 { "mka" } else { "mkv" };
+        name = format!("{stem}.{extension}");
+    } else if let Some(height) = height {
         let stem = Path::new(&name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -159,13 +175,15 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
         .filter(|p| p.is_absolute() && p.is_dir())
         .ok_or("Choose an existing download folder in LinuxIDM preferences.")?;
     let output = folder.join(&name);
-    for suffix in ["", ".part", ".part.json"] {
-        if folder
-            .join(format!("{name}{suffix}"))
-            .symlink_metadata()
-            .is_ok()
-        {
-            return Err("File already exists. Choose another name in LinuxIDM.");
+    if height.is_none() {
+        for suffix in ["", ".part", ".part.json"] {
+            if folder
+                .join(format!("{name}{suffix}"))
+                .symlink_metadata()
+                .is_ok()
+            {
+                return Err("File already exists. Choose another name in LinuxIDM.");
+            }
         }
     }
     if let Some(height) = height {
@@ -173,7 +191,7 @@ async fn handle(dir: &Path, message: Message) -> Result<Value> {
             .await
             .map_err(|_| "Open the updated desktop app and wait for the service upgrade.")?;
         let id = manager
-            .enqueue_video(&folder, url.as_str(), &name, height, 0, false)
+            .enqueue_video(&folder, url.as_str(), &name, height, 0, youtube.is_some())
             .map_err(
                 |_| "Cannot queue video. Check the link, resolution and file name in LinuxIDM.",
             )?;

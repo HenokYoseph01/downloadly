@@ -68,6 +68,17 @@ pub(crate) struct Store {
     dir: PathBuf,
 }
 
+struct JobLock(File);
+
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        // A concurrently spawned helper can inherit the open file description
+        // until exec. Release the lock now so an immediate requeue can claim it.
+        // SAFETY: self owns the descriptor until after drop returns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 // Held until the terminal state has been committed. Linux releases the lock
 // even if the worker is killed, so another CLI can safely recover the row.
 pub(crate) struct Claim {
@@ -80,11 +91,20 @@ pub(crate) struct Claim {
     pub bytes: u64,
     pub size: Option<u64>,
     pub elapsed_ms: u64,
-    _lock: File,
+    _lock: JobLock,
 }
 
 fn invalid(message: impl Into<String>) -> ManagerError {
     ManagerError::Invalid(message.into())
+}
+
+fn reject_watch_page(raw: &str) -> Result<()> {
+    if Url::parse(raw).is_ok_and(|url| crate::video::youtube_host(&url)) {
+        return Err(invalid(
+            "Choose a YouTube quality with linuxidm qualities URL, then use add-video.",
+        ));
+    }
+    Ok(())
 }
 
 fn public_source(url: &Url) -> Url {
@@ -111,6 +131,18 @@ const JOBS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS jobs (
                 finished_at INTEGER,
                 error TEXT
             );";
+
+impl Preferences {
+    /// A hover should never create a queue, run migrations or recover jobs.
+    pub fn read_only(dir: &Path) -> Result<Self> {
+        let path = dir.join("downloads.sqlite3");
+        if !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Store::load_preferences(&db)?.unwrap_or_default())
+    }
+}
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -182,8 +214,11 @@ impl Store {
     }
 
     pub fn saved_preferences(&self) -> Result<Option<Preferences>> {
-        let json: Option<String> = self
-            .db
+        Self::load_preferences(&self.db)
+    }
+
+    fn load_preferences(db: &Connection) -> Result<Option<Preferences>> {
+        let json: Option<String> = db
             .query_row("SELECT settings FROM preferences WHERE id=1", [], |r| {
                 r.get(0)
             })
@@ -220,7 +255,7 @@ impl Store {
         self.dir.join(format!("job-{id}.lock"))
     }
 
-    fn lock(&self, id: i64) -> Result<Option<File>> {
+    fn lock(&self, id: i64) -> Result<Option<JobLock>> {
         let file = File::options()
             .create(true)
             .append(true)
@@ -229,7 +264,7 @@ impl Store {
             .open(self.lock_path(id))?;
         // SAFETY: the descriptor is owned by file throughout the call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(file));
+            return Ok(Some(JobLock(file)));
         }
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
@@ -267,6 +302,7 @@ impl Store {
         direct: bool,
     ) -> Result<i64> {
         let tx = self.transaction()?;
+        reject_watch_page(url)?;
         let id = Self::insert(&tx, url, output, connections, priority, direct)?;
         tx.commit()?;
         Ok(id)
@@ -615,4 +651,19 @@ pub mod wire_path {
             Name::Bytes(b) => OsString::from_vec(b).into(),
         })
     }
+}
+
+#[test]
+fn helper_inheriting_a_descriptor_cannot_delay_requeue() {
+    let dir = std::env::temp_dir().join(format!("linuxidm-helper-lock-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    {
+        let store = Store::open(&dir).unwrap();
+        let guard = store.lock(1).unwrap().unwrap();
+        let _inherited = guard.0.try_clone().unwrap();
+        assert!(store.lock(1).unwrap().is_none());
+        drop(guard);
+        assert!(store.lock(1).unwrap().is_some());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

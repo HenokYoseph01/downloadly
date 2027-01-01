@@ -121,7 +121,7 @@ impl Store {
         let tx = self.transaction()?;
         let claim = self.lock_job(id, true)?;
         if claim.video_height.is_some() && connections != 1 {
-            return Err(invalid("FFmpeg manages stream connections"));
+            return Err(invalid("LinuxIDM manages video connections"));
         }
         tx.execute(
             "UPDATE jobs SET connections=?1,priority=?2 WHERE id=?3",
@@ -206,6 +206,9 @@ impl Store {
             }
             if candidate != folder.join(name) {
                 renamed += 1;
+            }
+            if video_height.is_none() {
+                super::reject_watch_page(url)?;
             }
             last_id = Self::insert(&tx, url, &candidate, connections, priority, false)?;
             if let Some(height) = video_height {

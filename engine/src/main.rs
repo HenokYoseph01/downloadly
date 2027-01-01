@@ -11,6 +11,8 @@ use linuxidm::{DownloadManager, MAX_CONNECTIONS, ManagerError, Result, Status};
 const HELP: &str = "Usage:
   linuxidm URL [OUTPUT] [--connections 1-16]
   linuxidm add URL [OUTPUT] [--connections 1-16] [--priority NUMBER]
+  linuxidm qualities URL
+  linuxidm add-video URL HEIGHT|audio [OUTPUT]
   linuxidm start | daemon | run [--jobs 1-16]
   linuxidm status | stop | watch
   linuxidm list | queue | history
@@ -82,6 +84,69 @@ async fn run() -> Result<()> {
     }
     linuxidm::install_interrupt_handler()?;
     match command.as_str() {
+        "qualities" => {
+            let [_, url] = &args[..] else {
+                return Err(usage());
+            };
+            let url = url.to_str().ok_or_else(usage)?;
+            for option in linuxidm::video::qualities(url).await? {
+                let label = if option.height == 0 {
+                    "audio".to_string()
+                } else {
+                    format!("{}p", option.height)
+                };
+                match option.bytes {
+                    Some(bytes) => println!("{label}  ≈{:.2} MiB", bytes as f64 / 1048576.),
+                    None => println!("{label}"),
+                }
+            }
+        }
+        "add-video" => {
+            let [_, url, quality, output @ ..] = &args[..] else {
+                return Err(usage());
+            };
+            let url = url.to_str().ok_or_else(usage)?;
+            let height = match quality.to_str().ok_or_else(usage)? {
+                "audio" => 0,
+                value => value
+                    .strip_suffix('p')
+                    .unwrap_or(value)
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(usage)?,
+            };
+            let path = match output {
+                [name] => env::current_dir()?.join(name),
+                [] => {
+                    let title = linuxidm::video::details(url).await?.title.ok_or_else(|| {
+                        ManagerError::Invalid(
+                            "No video title available. Supply an output filename.".into(),
+                        )
+                    })?;
+                    let extension = if height == 0 { "mka" } else { "mkv" };
+                    env::current_dir()?.join(format!("{title}.{extension}"))
+                }
+                _ => return Err(usage()),
+            };
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(usage)?;
+            let online = daemon::video_ready(&dir).await?;
+            let id = DownloadManager::open(&dir)?.enqueue_video(
+                path.parent().ok_or_else(usage)?,
+                url,
+                name,
+                height,
+                0,
+                false,
+            )?;
+            println!("Queued job {id} for {}", path.display());
+            if !online {
+                println!("Run linuxidm start to process the queue.");
+            }
+        }
         "start" | "daemon" | "run" => {
             let limit: usize = match &args[..] {
                 [_] => DownloadManager::open(&dir)?.job_limit(),

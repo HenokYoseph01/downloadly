@@ -185,3 +185,61 @@ fn upgrades_positive_only_video_table_without_losing_queued_streams() {
     assert!(!db.link(audio).unwrap().contains("hidden"));
     assert_eq!(db.link(id).unwrap(), url);
 }
+
+#[test]
+fn youtube_queue_keeps_the_id_and_discards_tracking_parameters() {
+    let profile = Profile::new("youtube");
+    let url = "https://www.youtube.com/watch?v=Test_123-45&list=test&si=private";
+    assert_eq!(
+        profile.send(&[CHROME], json!({"cmd":"add","url":url}))["ok"],
+        false
+    );
+    let reply = profile.send(&[CHROME], json!({"cmd":"video","url":url,"height":720}));
+    assert_eq!(reply, json!({"ok":true,"online":false,"id":1}));
+    let db = profile.db();
+    let job = &db.jobs().unwrap()[0];
+    assert_eq!(job.output, profile.0.join("youtube-Test_123-45.mkv"));
+    assert_eq!(job.source, "https://youtu.be/Test_123-45");
+    assert_eq!(db.link(job.id).unwrap(), job.source);
+    assert_eq!(job.video_height, Some(720));
+}
+
+#[test]
+fn appearance_only_exposes_saved_colors_and_works_offline() {
+    let profile = Profile::new("appearance");
+    let db = profile.db();
+    let mut prefs = db.preferences().unwrap();
+    prefs.accent = linuxidm::Accent::Crimson;
+    prefs.light = true;
+    db.save_preferences(&prefs).unwrap();
+    assert_eq!(
+        profile.send(&[CHROME], json!({"cmd":"appearance"})),
+        json!({"ok":true,"accent":"crimson","light":true})
+    );
+    assert!(!profile.0.join("linuxidm/control.sock").exists());
+}
+
+#[test]
+fn youtube_titles_stay_in_the_download_folder_and_collisions_are_numbered() {
+    let profile = Profile::new("titles");
+    let url = "https://youtu.be/Test_123-45";
+    let msg = json!({"cmd":"video","url":url,"height":720,"title":"../Test 1.2 / demo"});
+    let first = profile.send(&[CHROME], msg.clone());
+    let second = profile.send(&[CHROME], msg);
+    let audio = profile.send(
+        &[CHROME],
+        json!({"cmd":"audio","url":url,"title":"Test 1.2"}),
+    );
+    let jobs = profile.db().jobs().unwrap();
+    for (reply, name) in [
+        (first, "-Test 1.2 - demo.mkv"),
+        (second, "-Test 1.2 - demo (1).mkv"),
+        (audio, "Test 1.2.mka"),
+    ] {
+        let id = reply["id"].as_i64().unwrap();
+        assert_eq!(
+            jobs.iter().find(|j| j.id == id).unwrap().output,
+            profile.0.join(name)
+        );
+    }
+}

@@ -23,7 +23,8 @@ The window embeds its HTML, CSS, JavaScript, icons and Inter font. Rebuild
 after editing `desktop/ui/`. No frontend server is required. For an existing
 debug build, launch `./desktop/target/debug/linuxidm-desktop` directly.
 
-- **New download** (Ctrl+N) takes a direct HTTP or HTTPS link. Confirm the
+- **New download** (Ctrl+N) accepts a direct link, HLS or DASH stream, or
+  a [YouTube video](#youtube-setup). Confirm the
   suggested filename, destination, connection count and priority. The folder
   picker uses Zenity. You can also type an existing absolute folder path.
 - **Start service** processes the queued jobs, including jobs added from the
@@ -142,7 +143,9 @@ sudo apt install ffmpeg
   scan. The floating button is enabled by default. Reload any existing video
   tabs, hover over a video and click **Download video**. Turn off **Show on
   this site** to hide it for one hostname, or **Floating video button** to
-  hide it everywhere. Both switches save immediately. Use **Check quality** on a stream, choose the format, then click
+  hide it everywhere. Both switches save immediately. The floating button and
+  panel read your saved desktop accent and light or dark mode on hover.
+  Use **Check quality** on a stream, choose the format, then click
   **Download**. Direct files offer the original or audio only. When manual
   queueing is enabled, **Add to queue** waits for **Start service**.
 - **Try it locally** — From the repository root run
@@ -155,12 +158,82 @@ The scan checks the current page's video elements, direct links and visible
 stream resource URLs. It can miss embedded players, opaque blob URLs and
 sites with custom playback systems. Use links you have permission to download.
 Live, encrypted, DRM-protected and login-dependent streams are unsupported.
-Pasting a watch page URL does not extract its videos.
+YouTube is the only supported watch-page provider.
 
-Stream sizes marked with ≈ are estimates from duration and advertised
-bitrate. When bitrate is unavailable the size is omitted. LinuxIDM uses
+Sizes marked with ≈ use track sizes or estimates from duration and advertised
+bitrate. Unknown sizes are omitted. LinuxIDM uses
 [FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Stream-selection)
 to save video and audio in MKV or just the audio in MKA, without re-encoding.
+
+### YouTube setup
+
+Use a public or unlisted upload that you own or have permission to save.
+Install FFmpeg as above, Python 3 with pip and venv, and a current
+[JavaScript runtime supported by yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
+such as Node.js or Deno. From the project root, run
+
+```sh
+python3 browser/install_youtube.py
+```
+
+This installs [yt-dlp](https://github.com/yt-dlp/yt-dlp) with its default
+dependencies under `~/.local/lib/linuxidm/yt-dlp-env`. Run the same command
+to update it if YouTube changes or you switch Node versions. LinuxIDM also
+supports a current `yt-dlp` on PATH when the private environment is absent.
+The desktop, browser and daemon must be able to find the tools.
+
+1. Paste a watch, Shorts, embed or youtu.be link into **New download**.
+   In the browser, open the video and choose **Find videos** or hover over
+   the player and click **Download video**.
+2. Click **Check quality**. Choose a resolution for MKV or **Audio only**
+   for MKA. LinuxIDM suggests the video title as the filename and keeps
+   any custom name you typed. The browser adds a number for duplicate
+   titles. If the title is missing, the app and extension use the video ID.
+3. Click **Start download** in the desktop app or **Download** in the
+   extension. If automatic startup is off, use **Add to queue** and
+   **Start service** when ready.
+
+To see the same choices in a terminal, run these commands from `engine/`.
+Paste your link at the prompt. Use a height printed by the first command
+in place of `720p`, or use `audio`. Omit the output to use the YouTube
+title in the current directory. To pick your own filename, append an
+output ending in `.mkv` for video or `.mka` for audio.
+
+```sh
+read -r -p 'YouTube link> ' url
+cargo run -- qualities "$url"
+cargo run -- add-video "$url" 720p
+cargo run -- queue
+```
+
+Like `add`, `add-video` queues the job. A running service picks it up.
+If the service is stopped, `cargo run -- start` begins **all queued jobs**.
+
+#### From watch page to file
+
+A YouTube watch URL opens an HTML player. The extension recognizes the
+page URL even when the player uses a browser-local `blob:` address.
+[IDM describes its panel](https://internetdownloadmanager.com/register/new_faq/functions20.html)
+as responding to a player request. Here is how LinuxIDM handles the same task.
+
+1. [The extension](browser/extension/video-ui.js) keeps just the video ID
+   and ignores playlist, timestamp and tracking parameters. Checking quality
+   asks [the Rust engine](engine/src/video/youtube.rs) to run yt-dlp for
+   metadata. No browser cookies are imported.
+2. The engine groups direct, unprotected HTTPS formats by height. For
+   [separate video and audio](https://github.com/yt-dlp/yt-dlp/wiki/FAQ),
+   it pairs the preferred tracks and adds their sizes. The queue stores
+   the stable short link and selected height. Each attempt resolves fresh
+   temporary links and passes metadata to yt-dlp through a pipe.
+3. Rust streams the selected tracks into a private temporary folder under
+   the destination directory, applying the shared speed limit.
+   [The video engine](engine/src/video.rs) uses FFmpeg to copy the tracks
+   into one container, then checks duration, resolution and audio with
+   ffprobe before publishing the file. Allow space for both tracks and output.
+
+Only one video is handled per link. Playlists, live streams, DRM, signed-in
+sessions and videos without compatible direct tracks are unsupported.
+Pausing cancels the current YouTube transfer. Resuming starts it from zero.
 
 ### Resuming streams
 
@@ -238,12 +311,14 @@ hostnames where you hid the button, and a result message. The button uses
 [static content scripts](https://developer.chrome.com/docs/extensions/develop/concepts/content-scripts)
 on top-level HTTP and HTTPS pages. Your browser controls site access and may
 ask for approval on install or update. The switches control the button.
-No video URL is sent to LinuxIDM until you choose an action.
+Hovering requests just the accent and light or dark setting from the
+native host. No page or video URL is sent to LinuxIDM until you choose an action.
 **Find videos** uses `activeTab` and `scripting` to
 scan the active page on request. The scan results stay in the popup until
 it closes. Checking quality sends the chosen link to the native host.
-Stream URLs are passed as arguments to ffprobe and FFmpeg and may be visible
-to local users who can read process arguments.
+HLS and DASH links may appear in FFmpeg or ffprobe arguments. The short
+YouTube link appears in yt-dlp arguments. Local users who can read process
+arguments may see them.
 
 The host uses [Chrome native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 and [Firefox native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging).
@@ -515,7 +590,9 @@ uncheckpointed bytes again. On restart, the saved layout stays fixed and
 With FFmpeg installed, run `cargo build --locked --manifest-path engine/Cargo.toml`
 and `python3 -B browser/test_video.py` from the repository root. This tests
 automatic startup, size estimates, stream resume across service restart and
-the saved audio and video tracks with an isolated temporary queue.
+the saved audio and video tracks with an isolated temporary queue. The
+YouTube case simulates the watch-page response and uses synthetic local
+media. When yt-dlp is installed it handles the transfer from localhost.
 
 Run `node --test browser/test.cjs` from the repository root for the extension
 tests. The engine test suite also exercises the native host with an isolated

@@ -5,6 +5,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -15,6 +16,53 @@ from video_demo import generate
 
 BIN = Path(__file__).resolve().parents[1] / "engine/target/debug"
 ORIGIN = "chrome-extension://njkgfhdgjgdkacnhmlpiookockbjnlia/"
+
+
+def youtube_fixture(home, media, env, url):
+    # No YouTube requests. Substitute the watch-page response and serve our
+    # own tracks over localhost, using the real yt-dlp transfer when installed.
+    for name, track in [("video.mp4", "0:v:0"), ("audio.m4a", "0:a:0")]:
+        subprocess.run(["ffmpeg", "-v", "error", "-i", media / "pattern.mp4",
+                        "-map", track, "-c", "copy", media / name], check=True)
+    tool = Path.home() / ".local/lib/linuxidm/yt-dlp-env/bin/yt-dlp"
+    env["REAL_YTDLP"] = str(tool) if tool.is_file() else shutil.which("yt-dlp") or ""
+    env["PATH"] = str(home) + os.pathsep + env["PATH"]
+    env["LOCAL_MEDIA"] = url
+    helper = home / "yt-dlp"
+    helper.write_text("""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+media = Path.home() / "sample"
+args = sys.argv[1:]
+if "--dump-single-json" in args:
+    assert args[-1] == "https://youtu.be/Test_123-45"
+    formats = []
+    for code, name in [("140","audio.m4a"), ("134","video.mp4")]:
+        audio = code == "140"
+        formats.append(dict(format_id=code, ext=name.split(".")[1], protocol="https",
+                            url=os.environ["LOCAL_MEDIA"]+"/"+name, filesize=(media/name).stat().st_size,
+                            height=None if audio else 360, acodec="aac" if audio else "none",
+                            vcodec="none" if audio else "h264"))
+    data = json.dumps(dict(id="Test_123-45", title="Pattern / 1.2 አማርኛ", extractor="generic", extractor_key="Generic",
+                           availability="public", live_status="not_live", duration=4, formats=formats))
+    real = os.environ["REAL_YTDLP"]
+    if real:
+        # Include the selected formats and derived fields that the real
+        # extractor adds to a --dump-single-json response.
+        subprocess.run([real, *args[:-2], "--load-info-json", "-"], input=data, text=True, check=True)
+    else:
+        print(data)
+else:
+    assert "--load-info-json" in args and args[-2:] == ["-o","-"]
+    real = os.environ["REAL_YTDLP"]
+    if real:
+        os.execv(real, [real, *args])
+    info = json.load(sys.stdin)
+    code = args[args.index("-f")+1]
+    track = next(t for t in info["formats"] if t["format_id"] == code)
+    sys.stdout.buffer.write((media / track["url"].split("/")[-1]).read_bytes())
+""")
+    helper.chmod(0o700)
 
 
 def run(home):
@@ -42,7 +90,7 @@ def run(home):
             super().do_GET()
 
     def cli(*args):
-        return subprocess.check_output([BIN / "linuxidm", *args], env=env, text=True, timeout=12)
+        return subprocess.check_output([BIN / "linuxidm", *args], env=env, cwd=downloads, text=True, timeout=12)
 
     def host(**message):
         data = json.dumps(message).encode()
@@ -65,6 +113,7 @@ def run(home):
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Server, directory=media)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}"
+        youtube_fixture(home, media, env, url)
         hls, dash = url + "/hls.m3u8", url + "/dash.mpd"
         try:
             options = host(cmd="probe", url=dash)["options"]
@@ -88,7 +137,19 @@ def run(home):
             host(cmd="video", url=dash, height=180)
             host(cmd="audio", url=url + "/pattern.mp4")
             wait_for("Completed", 5)
+            watch = "https://www.youtube.com/watch?v=Test_123-45&list=ignore"
+            details = host(cmd="probe", url=watch)
+            assert details["title"] == "Pattern - 1.2 አማርኛ", details
+            options = details["options"]
+            assert [o["height"] for o in options] == [360, 0]
+            host(cmd="video", url=watch, height=360, title=details["title"])
+            assert cli("qualities", watch).splitlines()[0].startswith("360p")
+            assert "Queued" in cli("add-video", watch, "audio")
+            wait_for("Completed", 7)
+            if env["REAL_YTDLP"]:
+                assert counts["/video.mp4"] and counts["/audio.m4a"], counts
             for name, height in [("hls-360p.mkv", 360), ("dash-180p.mkv", 180),
+                                 ("Pattern - 1.2 አማርኛ.mkv", 360), ("Pattern - 1.2 አማርኛ.mka", None),
                                  ("hls.mka", None), ("dash.mka", None), ("pattern.mka", None)]:
                 data = subprocess.check_output([
                     "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,height",
@@ -100,7 +161,7 @@ def run(home):
                     [height] if height else []
                 )
             assert not list((home / "linuxidm").glob("stream-*"))
-            print("Verified automatic startup, sizes, HLS resume across restart, DASH and audio.")
+            print("Verified automatic startup, sizes, HLS resume across restart, DASH, audio and local YouTube fixture.")
         finally:
             release.set()
             if host(cmd="status")["online"]:

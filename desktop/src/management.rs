@@ -205,8 +205,8 @@ fn perform(dir: &Path, request: Management) -> Result<String> {
 #[tauri::command]
 pub async fn video_qualities(
     url: String,
-) -> std::result::Result<Vec<linuxidm::video::Quality>, String> {
-    linuxidm::video::qualities(&url)
+) -> std::result::Result<linuxidm::video::VideoDetails, String> {
+    linuxidm::video::details(&url)
         .await
         .map_err(|e| e.to_string())
 }

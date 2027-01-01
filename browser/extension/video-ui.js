@@ -6,6 +6,31 @@ function findVideos(player = null) {
   const found = new Map()
   const all = [...document.querySelectorAll('video')]
   const players = player ? [player] : all
+  // The player often uses blob: URLs. Resolve just the current video when
+  // the user asks, ignoring playlist parameters and temporary player URLs.
+  if (globalThis.location?.href) {
+    const page = new URL(location.href)
+    if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(page.hostname)) {
+      if (page.port || page.username || page.password || players.some((v) => v.mediaKeys)) return []
+      const path = page.pathname.replace(/\/$/, '')
+      const id =
+        page.hostname === 'youtu.be'
+          ? path.slice(1)
+          : path === '/watch'
+            ? page.searchParams.get('v')
+            : path.match(/^\/(?:shorts|embed)\/([^/]+)$/)?.[1]
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(id || '')) return []
+      return [
+        {
+          url: 'https://youtu.be/' + id,
+          stream: true,
+          type: 'YouTube',
+          label: document.title?.replace(/ - YouTube$/, '').slice(0, 100) || id,
+          host: page.hostname,
+        },
+      ]
+    }
+  }
   function add(raw, player = false) {
     if (!raw || raw.length > 16384 || found.size >= 40) return
     try {
@@ -57,6 +82,7 @@ async function videoRequest(message) {
 }
 
 function videoRow(item) {
+  let videoTitle
   const row = document.createElement('article')
   const title = document.createElement('strong')
   title.textContent = item.type + ' · ' + item.label
@@ -86,12 +112,20 @@ function videoRow(item) {
   }
   action.onclick = async (event) => {
     if (!event.isTrusted) return
+    if (item.type === 'YouTube' && globalThis.linuxidmOverlay && findVideos()[0]?.url !== item.url) {
+      note.textContent = 'Video changed. Reopen the download panel.'
+      return
+    }
     action.disabled = true
     const checking = item.stream && !quality.value
     note.textContent = checking ? 'Checking available resolutions…' : 'Adding to LinuxIDM…'
     try {
       if (checking) {
         const result = await videoRequest({ cmd: 'probe', url: item.url })
+        if (item.type === 'YouTube' && result.title) {
+          videoTitle = result.title
+          title.textContent = 'YouTube · ' + videoTitle
+        }
         const options = result.options ?? result.heights.map((height) => ({ height }))
         for (const { height, bytes } of options) {
           const size = bytes
@@ -112,9 +146,9 @@ function videoRow(item) {
       } else {
         const result = await videoRequest(
           quality.value === '0'
-            ? { cmd: 'audio', url: item.url }
+            ? { cmd: 'audio', url: item.url, title: videoTitle }
             : item.stream
-              ? { cmd: 'video', url: item.url, height: Number(quality.value) }
+              ? { cmd: 'video', url: item.url, height: Number(quality.value), title: videoTitle }
               : { cmd: 'add', url: item.url },
         )
         controls.remove()

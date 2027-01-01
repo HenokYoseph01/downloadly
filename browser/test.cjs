@@ -126,8 +126,9 @@ test('only a confirmed job cancels the browser copy', async () => {
   }
 })
 
-function scan(players, links, resources) {
+function scan(players, links, resources, href) {
   const context = {
+    location: { href },
     URL,
     document: {
       querySelectorAll: (tag) => (tag === 'video' ? players : links.map((href) => ({ href }))),
@@ -288,4 +289,62 @@ test('popup saves site switches without asking for permission or reading the tab
   site.checked = true
   await site.onchange()
   assert.deepEqual(prefs, {})
+})
+
+test('YouTube scan returns just the selected video without playlist or tracking data', () => {
+  const player = { currentSrc: 'blob:media', querySelectorAll: () => [] }
+  const urls = [
+    'https://www.youtube.com/watch?v=Test_123-45&list=other',
+    'https://m.youtube.com/shorts/Test_123-45?si=test',
+    'https://youtu.be/Test_123-45',
+  ]
+  for (const page of urls) {
+    const candidates = scan([player], ['https://cdn.example/ad.mp4'], [], page)
+    assert.equal(candidates.length, 1)
+    assert.equal(candidates[0].url, urls[2])
+    assert.equal(candidates[0].stream, true)
+  }
+  for (const page of [
+    'https://www.youtube.com/playlist?list=foo',
+    'https://www.youtube.com/watch?v=bad',
+    'https://www.youtube.com.example/watch?v=Test_123-45',
+  ]) {
+    assert.deepEqual(scan([player], [], [], page), [])
+  }
+  assert.deepEqual(scan([{ ...player, mediaKeys: {} }], [], [], urls[0]), [])
+})
+
+test('appearance relay omits URLs and checks exclusions before requesting the desktop colors', async () => {
+  const { overlay, calls } = extension({ ok: true, accent: 'crimson', light: true })
+  const request = { linuxidm: { cmd: 'appearance', url: item.url } }
+  const sender = { id: 'test', frameId: 0, tab: {}, url: 'https://site.example/video?token=secret' }
+  const send = (s) => new Promise((resolve) => overlay(request, s, resolve))
+  assert.equal((await send({ ...sender, url: 'https://private.example/' })).ok, false)
+  assert.equal(calls.length, 0)
+  assert.equal((await send(sender)).accent, 'crimson')
+  assert.deepEqual({ ...calls[0] }, { cmd: 'appearance' })
+})
+
+test('the floating button uses every desktop dark and light accent pair', () => {
+  const css = fs.readFileSync(__dirname + '/../desktop/ui/style.css', 'utf8')
+  const js = fs.readFileSync(__dirname + '/extension/overlay.js', 'utf8')
+  const pairs = [
+    ...css.matchAll(
+      /data-accent='(\w+)'\] \{\s+--dark-color: (#[\da-f]+);\s+--light-color: (#[\da-f]+);/g,
+    ),
+  ]
+  assert.equal(pairs.length, 7)
+  for (const [, accent, dark, light] of pairs)
+    assert.ok(js.includes(accent + ": ['" + dark + "', '" + light + "']"))
+})
+
+test('the overlay relays YouTube titles with audio and video selections', async () => {
+  const { overlay, calls } = extension({ ok: true, id: 1 })
+  const sender = { id: 'test', frameId: 0, tab: {}, url: 'https://www.youtube.com/watch?v=Test_123-45' }
+  for (const cmd of ['video', 'audio']) {
+    const request = { cmd, url: 'https://youtu.be/Test_123-45', title: 'A real title' }
+    if (cmd === 'video') request.height = 720
+    await new Promise((resolve) => overlay({ linuxidm: request }, sender, resolve))
+    assert.deepEqual({ ...calls.at(-1) }, request)
+  }
 })

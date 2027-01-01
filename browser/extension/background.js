@@ -135,12 +135,13 @@ api.permissions.onRemoved.addListener(({ permissions }) => {
   if (permissions?.includes('downloads')) api.downloads?.onCreated.removeListener(capture)
 })
 
-// Content scripts have no native messaging access. Relay only explicit media
-// actions from a top-level page with the button enabled in a normal browsing session.
+// Relay a URL-free appearance request on hover. Only explicit media actions
+// send a URL to the native host. Require an enabled, normal top-level tab.
 api.runtime.onMessage.addListener((message, sender, respond) => {
   const request = message?.linuxidm
   const page = direct(sender.url)
-  const url = direct(request?.url)
+  const appearance = request?.cmd === 'appearance'
+  const url = appearance ? page : direct(request?.url)
   if (
     !request ||
     sender.id !== api.runtime.id ||
@@ -149,7 +150,7 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
     sender.frameId !== 0 ||
     !page ||
     !url ||
-    !['probe', 'add', 'video', 'audio'].includes(request.cmd)
+    !['appearance', 'probe', 'add', 'video', 'audio'].includes(request.cmd)
   )
     return false
   const forward = async () => {
@@ -159,7 +160,10 @@ api.runtime.onMessage.addListener((message, sender, respond) => {
         ok: false,
         error: excluded ? 'Site excluded in LinuxIDM settings.' : 'The video button is disabled.',
       }
+    if (appearance) return api.runtime.sendNativeMessage(host, { cmd: 'appearance' })
     const data = { cmd: request.cmd, url: url.href }
+    if (['video', 'audio'].includes(request.cmd) && typeof request.title === 'string')
+      data.title = request.title
     if (request.cmd === 'video') data.height = request.height
     return api.runtime.sendNativeMessage(host, data)
   }

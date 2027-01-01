@@ -11,20 +11,22 @@
   style.textContent = `
     :host { all:initial!important;position:fixed!important;left:var(--idm-x)!important;top:var(--idm-y)!important;z-index:2147483647!important;display:block!important; }
     * {box-sizing:border-box}
-    section{position:absolute;right:0;top:0;font:13px/1.45 system-ui,sans-serif;color:#f3f7f9;display:grid;justify-items:end;gap:6px;color-scheme:dark}
-    button,select {cursor:pointer;border:0;border-radius:8px;padding:9px 12px;font:600 13px system-ui;color:#0e201f;background:#60e6b8;}
-    button:focus-visible,select:focus-visible{outline:2px solid white;outline-offset:2px}
+    section{--accent:#5de4b7;--on-accent:#101820;--surface:#171a1e;--edge:#353e48;--muted:#b3c5ce;--field:#303b45;position:absolute;right:0;top:0;font:13px/1.45 system-ui,sans-serif;color:#f3f7f9;display:grid;justify-items:end;gap:6px;color-scheme:dark}
+    section.light{color-scheme:light;color:#18222e;--on-accent:#fff;--surface:#fff;--edge:#dfe4ea;--muted:#536171;--field:#eaf0f4}
+    button,select {cursor:pointer;border:0;border-radius:8px;padding:9px 12px;font:600 13px system-ui;color:var(--on-accent);background:var(--accent);}
+    button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     button:hover {filter:brightness(1.1)}
+    .light button:hover {filter:brightness(.88)}
     button:disabled{opacity:.6;cursor:wait}
     #toggle {white-space:nowrap;box-shadow:0 3px 16px #0006}
     #toggle span {margin-left:7px;font-size:11px}
-    #list{width:min(312px,92vw);max-height:min(330px,52vh);overflow:auto;background:#171b21;border:1px solid #38454b;border-radius:13px;padding:4px 14px;box-shadow:0 10px 30px #0007}
+    #list{width:min(312px,92vw);max-height:min(330px,52vh);overflow:auto;background:var(--surface);border:1px solid var(--edge);border-radius:13px;padding:4px 14px;box-shadow:0 10px 30px #0007}
     article {padding:11px 0;overflow-wrap:anywhere}
-    article+article{border-top:1px solid #353e48}
+    article+article{border-top:1px solid var(--edge)}
     strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    small{display:block;color:#b3c5ce;font-size:12px;margin-top:3px}
+    small{display:block;color:var(--muted);font-size:12px;margin-top:3px}
     article div{display:flex;gap:6px;margin-top:8px}
-    select{min-width:0;flex:1;background:#303b45;color:white;padding:7px}
+    select{min-width:0;flex:1;background:var(--field);color:inherit;padding:7px}
     [hidden]{display:none!important}
   `
   const panel = document.createElement('section')
@@ -39,7 +41,32 @@
   panel.append(toggle, list)
   root.append(style, panel)
 
+  // Match the desktop palette. No page or media URL is needed to read it.
+  const palette = {
+    mint: ['#5de4b7', '#067356'],
+    ocean: ['#70bcff', '#125fba'],
+    iris: ['#b69aff', '#6841c4'],
+    rose: ['#ff97c7', '#ad2067'],
+    crimson: ['#ff6378', '#b30c35'],
+    amber: ['#ffbf62', '#925000'],
+    lime: ['#b2e471', '#406c15'],
+  }
   let player, timer, frame
+  let pendingTheme = false
+  async function updateTheme() {
+    if (!player || pendingTheme) return
+    pendingTheme = true
+    try {
+      const theme = await browserApi.runtime.sendMessage({ linuxidm: { cmd: 'appearance' } })
+      if (!theme?.ok || !Object.hasOwn(palette, theme.accent)) return
+      panel.classList.toggle('light', theme.light === true)
+      panel.style.setProperty('--accent', palette[theme.accent][theme.light ? 1 : 0])
+    } catch {
+      // Keep the last usable theme when the native host is offline.
+    } finally {
+      pendingTheme = false
+    }
+  }
   function hide() {
     clearTimeout(timer)
     cancelAnimationFrame(frame)
@@ -84,7 +111,7 @@
   }
   function hover(event) {
     if (!event.isTrusted) return
-    const target = event.target
+    const target = event.target.closest?.('.html5-video-player')?.querySelector('video') ?? event.target
     if (target === host || target === player) {
       clearTimeout(timer)
       return
@@ -92,6 +119,7 @@
     if (target instanceof HTMLVideoElement && !target.mediaKeys && findVideos(target).length) {
       hide()
       player = target
+      updateTheme()
       document.documentElement.append(host)
       position()
     } else if (player && list.hidden) {
@@ -115,6 +143,9 @@
   const listeners = {
     pointerover: hover,
     focusin: hover,
+    focus: (event) => {
+      if (event.target === window) updateTheme()
+    },
     pointerdown: close,
     keydown: close,
     scroll: reposition,

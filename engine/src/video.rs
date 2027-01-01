@@ -1,6 +1,7 @@
-//! User-selected, on-demand HLS and DASH. Ordinary files use the HTTP engine.
+//! User-selected, on-demand HLS, DASH and YouTube videos. Ordinary files use the HTTP engine.
 mod cache;
 mod segments;
+mod youtube;
 use crate::interrupt;
 pub(crate) use cache::clear;
 use reqwest::Url;
@@ -14,6 +15,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
+pub(crate) use youtube::youtube_host;
+pub use youtube::{title_stem, youtube_id};
 
 const INSTALL: &str = "Install FFmpeg (including ffprobe) to download streams.";
 const UNAVAILABLE: &str = "Cannot read this stream. Check the link and access permissions.";
@@ -31,13 +34,9 @@ fn direct_format(url: &Url) -> Option<&'static str> {
     }
 }
 
-fn manifest_url(raw: &str) -> io::Result<Url> {
-    media_url(raw, false)
-}
-
 pub(crate) fn media_url(raw: &str, audio: bool) -> io::Result<Url> {
     let invalid =
-        || io::Error::other("Enter an HTTP or HTTPS .m3u8 or .mpd link without credentials.");
+        || io::Error::other("Enter a YouTube video, .m3u8 or .mpd link without credentials.");
     let mut url = Url::parse(raw).map_err(|_| invalid())?;
     let path = url.path().to_ascii_lowercase();
     if raw.len() > 16384
@@ -45,9 +44,17 @@ pub(crate) fn media_url(raw: &str, audio: bool) -> io::Result<Url> {
         || !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
-        || !(path.ends_with(".m3u8")
-            || path.ends_with(".mpd")
-            || audio && direct_format(&url).is_some())
+    {
+        return Err(invalid());
+    }
+    if youtube_host(&url) {
+        let id = youtube_id(&url)
+            .ok_or_else(|| io::Error::other("Paste a link to a single YouTube video."))?;
+        return Url::parse(&format!("https://youtu.be/{id}")).map_err(|_| invalid());
+    }
+    if !(path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+        || audio && direct_format(&url).is_some())
     {
         return Err(invalid());
     }
@@ -289,11 +296,28 @@ impl Media {
         Ok(choices)
     }
 }
-pub async fn qualities(raw: &str) -> io::Result<Vec<Quality>> {
-    let url = manifest_url(raw)?;
-    inspect(&url)
+#[derive(serde::Serialize)]
+pub struct VideoDetails {
+    pub title: Option<String>,
+    pub options: Vec<Quality>,
+}
+
+pub async fn details(raw: &str) -> io::Result<VideoDetails> {
+    let url = media_url(raw, false)?;
+    if let Some(id) = youtube_id(&url) {
+        return youtube::details(&url, &id).await;
+    }
+    let options = inspect(&url)
         .await?
-        .options(url.path().to_ascii_lowercase().ends_with(".mpd"))
+        .options(url.path().to_ascii_lowercase().ends_with(".mpd"))?;
+    Ok(VideoDetails {
+        title: None,
+        options,
+    })
+}
+
+pub async fn qualities(raw: &str) -> io::Result<Vec<Quality>> {
+    Ok(details(raw).await?.options)
 }
 
 // A private sibling keeps FFmpeg from overwriting a user's file and lets
@@ -311,7 +335,9 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("video.mkv"));
+        for name in ["video.mkv", "0", "1"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -325,7 +351,8 @@ pub(crate) async fn download(
 ) -> io::Result<u64> {
     let url = media_url(raw, height == 0)?;
     let direct = direct_format(&url);
-    let plan = if direct.is_some() {
+    let youtube = youtube_id(&url);
+    let plan = if direct.is_some() || youtube.is_some() {
         None
     } else {
         interrupt::wait(timeout(
@@ -339,7 +366,11 @@ pub(crate) async fn download(
     let path = scratch.0.join("video.mkv");
     let mut cmd = tool("ffmpeg");
     cmd.args(["-nostdin", "-n", "-xerror"]);
-    let (expected, needs_audio) = if let Some(format) = direct {
+    let (expected, needs_audio) = if let Some(id) = youtube {
+        let duration =
+            youtube::fetch(&url, &id, height, &scratch.0, &mut cmd, &mut progress).await?;
+        (duration, true)
+    } else if let Some(format) = direct {
         // Direct files can interleave audio and video. Acquire the original
         // with the regular range/ETag engine, then copy just the audio track.
         if !cache.try_exists()? {
@@ -410,7 +441,7 @@ pub(crate) async fn download(
         }
         (media.duration()?, audio.is_some())
     };
-    let cached = cache.exists();
+    let cached = youtube_host(&url) || cache.exists();
     interrupt::check()?;
     cmd.args(["-map_metadata", "-1", "-c", "copy", "-f", "matroska"])
         .arg(&path);
@@ -464,17 +495,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_http_manifests_are_accepted() {
+    fn reject_unsafe_and_indirect_manifest_urls() {
         for raw in [
             "file:///tmp/master.m3u8",
             "https://user:pass@example.org/list.mpd",
             "https://example.org/watch?media=a.m3u8",
             "https://example.org/a\n.mpd",
         ] {
-            assert!(manifest_url(raw).is_err());
+            assert!(media_url(raw, false).is_err());
         }
         assert_eq!(
-            manifest_url("https://example.org/clip.MPD?key=one#t=5")
+            media_url("https://example.org/clip.MPD?key=one#t=5", false)
                 .unwrap()
                 .as_str(),
             "https://example.org/clip.MPD?key=one"
