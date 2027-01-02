@@ -20,14 +20,14 @@ const themes = [
   },
   {
     id: 'wine',
-    name: 'Wine Red',
-    sky: ['#4a112f', '#fc8490'],
-    sun: [91, 27, 14, '#ffcfb4'],
+    name: 'Garnet',
+    sky: ['#240204', '#df4534'],
+    sun: [91, 27, 14, '#ffb17d'],
     detail: [18, 9, 6, stars],
-    landscape: `<path fill="#b5365c" d="M0 27Q30 23 68 40T144 27V64H0Z"/>
-      <path fill="#761a40" d="M0 54Q42 44 84 37T144 40V64H0Z"/>
-      <path fill="#390f29" d="M0 38Q57 39 97 57T144 45V64H0ZM18 43Q15 33 20 18Q25 33 22 43ZM26 44Q24 37 28 25Q32 37 30 44Z"/>
-      <path stroke="#f5a5a1" opacity=".65" d="M66 33h43M81 30h31M85 36h13"/>`,
+    landscape: `<path fill="#940f13" d="M0 27Q30 23 68 40T144 27V64H0Z"/>
+      <path fill="#580509" d="M0 54Q42 44 84 37T144 40V64H0Z"/>
+      <path fill="#260204" d="M0 38Q57 39 97 57T144 45V64H0ZM18 43Q15 33 20 18Q25 33 22 43ZM26 44Q24 37 28 25Q32 37 30 44Z"/>
+      <path stroke="#ff9566" opacity=".65" d="M66 33h43M81 30h31M85 36h13"/>`,
   },
   {
     id: 'tropical',

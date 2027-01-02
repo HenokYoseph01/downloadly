@@ -15,6 +15,8 @@
     section.light{color-scheme:light;color:#18222e;--on-accent:#fff;--surface:#fff;--edge:#dfe4ea;--muted:#536171;--field:#eaf0f4}
     button,select {cursor:pointer;border:0;border-radius:8px;padding:9px 12px;font:600 13px system-ui;color:var(--on-accent);background:var(--accent);}
     button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    section.garnet:not(.light) button {border:1px solid #c54c47;padding:8px 11px}
+    section.garnet:not(.light) :focus-visible {outline-color:#ff8b80}
     button:hover {filter:brightness(1.1)}
     .light button:hover {filter:brightness(.88)}
     button:disabled{opacity:.6;cursor:wait}
@@ -47,7 +49,7 @@
     ocean: ['#70bcff', '#125fba'],
     iris: ['#b69aff', '#6841c4'],
     rose: ['#ff97c7', '#ad2067'],
-    wine: ['#922447', '#82173b'],
+    wine: ['#630509', '#500307'],
     tropical: ['#ffb044', '#a44404'],
     teal: ['#60d6c9', '#006f69'],
     vintage: ['#e7bd8b', '#673e27'],
@@ -64,6 +66,7 @@
       const accent = theme?.accent === 'crimson' ? 'wine' : theme?.accent
       if (!theme?.ok || !Object.hasOwn(palette, accent)) return
       panel.classList.toggle('light', theme.light === true)
+      panel.classList.toggle('garnet', accent === 'wine')
       panel.style.setProperty('--accent', palette[accent][theme.light ? 1 : 0])
       panel.style.setProperty('--on-accent', accent === 'wine' ? '#fff' : '')
     } catch {

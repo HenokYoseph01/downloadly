@@ -98,9 +98,9 @@ them across restarts. A new installation uses the dark theme, adaptive
 connections with a maximum of eight per file, two simultaneous downloads
 and unlimited speed. Existing connection limits are preserved.
 
-- **Color theme** includes Mint, Wine Red, Tropical & Sunset, Teal, Coral &
+- **Color theme** includes Mint, Garnet, Tropical & Sunset, Teal, Coral &
   Gray, Vintage Warmth, Ocean, Iris, Rose, Amber and Lime. Saved Crimson
-  selections open as Wine Red. Scroll over the preview cards or use the
+  and Wine Red selections open as Garnet. Scroll over the cards or use the
   arrow buttons to browse. Select a card to preview it, or focus the
   selected card and use the arrow keys. **Light theme** switches between
   light and dark previews. The animations respect reduced motion.
