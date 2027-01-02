@@ -263,7 +263,7 @@ async fn ctrl_c_checkpoints_and_reopens_parallel_download() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn overlapping_429s_share_longest_cooldown_and_drain_before_serial_retries() {
+async fn overlapping_429_and_503_share_longest_cooldown_and_drain_before_serial_retries() {
     let f = Fixture::new();
     let data = b"abcdefghijklmnop";
     let start = tokio::time::Instant::now();
@@ -282,7 +282,7 @@ async fn overlapping_429s_share_longest_cooldown_and_drain_before_serial_retries
             tokio::time::sleep(Duration::from_millis(10)).await;
             if a < 10 {
                 active.set(active.get() - 1);
-                return Ok(response(429)
+                return Ok(response(if a == 8 { 503 } else { 429 })
                     .header(RETRY_AFTER, if a == 8 { "10" } else { "3" })
                     .body("")
                     .unwrap()

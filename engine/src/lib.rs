@@ -9,7 +9,7 @@ mod preferences;
 mod store;
 pub mod video;
 
-pub use downloader::download;
+pub use downloader::{RetryInfo, download};
 pub use interrupt::install as install_interrupt_handler;
 pub use manager::{DownloadManager, QueueReport};
 pub use preferences::{Accent, Preferences};

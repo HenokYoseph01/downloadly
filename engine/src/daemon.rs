@@ -78,6 +78,8 @@ pub enum Reply {
         supports_adaptive_connections: bool,
         #[serde(default)]
         supports_palettes: bool,
+        #[serde(default)]
+        supports_recovery: bool,
     },
     Added {
         id: i64,
@@ -262,6 +264,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             supports_dynamic_ranges: true,
             supports_adaptive_connections: true,
             supports_palettes: true,
+            supports_recovery: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -478,7 +481,7 @@ async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
         Some(Reply::Status {
             pid: actual,
             jobs,
-            supports_adaptive_connections: false,
+            supports_recovery: false,
             ..
         }) if actual == pid => Some(jobs),
         _ => None,

@@ -82,7 +82,12 @@ impl DownloadManager {
         let mut jobs = self.store.list()?;
         let transfers = self.transfers.borrow();
         for job in &mut jobs {
-            job.active_connections = transfers.get(&job.id).map(|t| t.active());
+            if let Some(plan) = transfers.get(&job.id) {
+                job.active_connections = Some(plan.active());
+                if job.status == crate::Status::Running && job.active_connections == Some(0) {
+                    job.retry = plan.retry_info();
+                }
+            }
         }
         Ok(jobs)
     }

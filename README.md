@@ -541,8 +541,8 @@ the gain is smaller, the target drops back and new trials wait eight seconds.
 
 Slow response headers, transient errors or sustained loss of speed can
 halve the target. Active requests may finish while the count drops. New
-trials pause near the configured speed cap. HTTP 429 takes priority over
-all scaling decisions and forces serial requests after the cooldown.
+trials pause near the configured speed cap. A shared cooldown takes priority
+over scaling and forces serial requests when it ends.
 
 The desktop row and `linuxidm watch` show the service's live request count
 and the job's limit, such as `3/8`. These are concurrent HTTP requests.
@@ -571,7 +571,7 @@ already written stay in place and count toward progress once.
 This happens automatically on range downloads with at least two connections.
 Each new half must be at least 1 MiB. A file can have up to 96 pieces, with
 at most the selected number of connections active. A worker that needed a
-retry keeps its range and retry budget for the rest of the attempt. Extra
+retry keeps ownership of its range for the rest of the attempt. Extra
 requests can add overhead on high-latency links.
 
 Try the local demo from the repository root. It starts a temporary server
@@ -583,12 +583,47 @@ cargo build --locked --manifest-path engine/Cargo.toml
 python3 engine/redistribution_demo.py
 ```
 
+### Automatic recovery
+
+Direct HTTP and HTTPS downloads retry automatically. When all requests for a
+file are waiting, its desktop row and `linuxidm list` or `linuxidm watch`
+show the reason, attempt and countdown. The job still occupies a download
+slot. You can pause or cancel it during the wait. A foreground CLI download
+prints the delay when it schedules each retry.
+
+- Dropped connections, timeouts and incomplete responses get up to six
+  retries after 1, 2, 4, 8, 16 and 32 seconds. These are waits between
+  requests. Connection and read timeouts add to the elapsed time.
+- Temporary HTTP errors (408, 429, 500, 502, 503 and 504) have a separate
+  three-retry limit with waits of 1, 2 and 4 seconds. The server may extend
+  a wait with a numeric or HTTP-date `Retry-After` header. An invalid delay
+  or one over 60 seconds stops automatic retries.
+- An individual transfer or range regains its retries after advancing at
+  least 1 MiB past its previous reset point. Downloading the same prefix
+  repeatedly cannot reset the count. Resume still requires a strong ETag
+  and range support.
+- HTTP 401, 403 and 404, disk errors and file version mismatches stop
+  immediately. Check the error before retrying. An expired link may need
+  **Refresh download URL**.
+
+Run a four-second local demonstration from the repository root. It uses a
+temporary queue, drops a transfer halfway through, returns HTTP 503 with a
+dated retry deadline, then checks the resume requests and every output byte.
+
+```sh
+cargo build --locked --manifest-path engine/Cargo.toml
+python3 engine/recovery_demo.py
+```
+
 ### Rate limits and integrity
 
-After HTTP 429, workers share one cooldown. Active transfers can finish while
-new requests wait for the longest applicable Retry-After delay. The remaining
-ranges run one at a time. If the download stops, rerun the original command
-with `--connections 1` to resume conservatively from the saved ranges.
+On HTTP 429, HTTP 503 or another retryable response with `Retry-After`,
+ranges of the same file share a cooldown. Active requests can finish.
+The remaining ranges wait for the longest applicable delay and then run
+one at a time, with up to three consecutive shared retries. If the download
+stops, rerun the original command with `--connections 1` to resume
+conservatively from the saved ranges.
+
 LinuxIDM checks each response's bounds and file version, then verifies coverage,
 length and each segment's SHA-256 against the bytes read back from disk.
 These local checks do not authenticate the publisher's original file.
@@ -639,9 +674,7 @@ remaining work across up to `--connections` workers.
   restarts the file. HTTP 416 triggers a fresh full request.
 - A mismatched or missing sidecar, an unrelated partial file, or a concurrent
   writer stops the download. Choose another output name to start separately.
-- Network failures and HTTP 408, 429, 500, 502, 503 and 504 trigger up to three
-  retries after 1, 2 and 4 seconds. Numeric Retry-After values up to 60 seconds
-  can extend the wait. Longer or unrecognized values stop automatic retries.
+- See [Automatic recovery](#automatic-recovery) for retry limits and delays.
 - Terminal progress includes saved bytes in the percentage. Speed and ETA use
   only the current attempt. Unknown sizes show bytes and speed.
 - After a complete transfer, LinuxIDM syncs the data, creates the destination

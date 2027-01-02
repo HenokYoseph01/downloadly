@@ -363,3 +363,41 @@ async fn upgrade_waits_for_idle_and_loads_preferences_saved_while_waiting() {
     .await
     .unwrap();
 }
+
+#[test]
+fn retry_countdown_is_live_and_pause_and_cancel_interrupt_it() {
+    let f = Fixture::new();
+    let _service = Service(&f);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/file?token=secret",
+        listener.local_addr().unwrap()
+    );
+    f.run(&["start", "--jobs", "1"]);
+    for (id, action, status, connections) in [
+        ("1", "pause", "Paused", "1"),
+        ("2", "cancel", "Cancelled", "8"),
+    ] {
+        f.run(&[
+            "add",
+            &url,
+            &format!("file{id}"),
+            "--connections",
+            connections,
+        ]);
+        let (mut stream, _) = accept(&listener);
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        wait_until(|| f.run(&["list"]).contains("HTTP 503 · retry 1/3 in "));
+        let listing = f.run(&["list"]);
+        assert!(!listing.contains("secret"));
+        assert!(listing.contains(&format!("0/{connections}")));
+        f.run(&[action, id]);
+        wait_until(|| f.run(&["list"]).contains(status));
+        assert!(!f.run(&["list"]).contains("retry"));
+        assert!(!f.0.join(format!("file{id}")).exists());
+    }
+}

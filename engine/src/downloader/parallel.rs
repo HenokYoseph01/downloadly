@@ -37,27 +37,39 @@ impl RequestGate<'_> {
 
     fn throttle(&self, response: &Response) -> io::Result<()> {
         let now = Instant::now();
-        let (error, delay) = match status_error(response) {
-            Failure::Retry(error, seconds) => (error, seconds),
+        let (error, cause) = match status_error(response) {
+            Failure::Retry(error, cause) => (error, cause),
             Failure::Stop(error) => return Err(error),
         };
         let previous = self.until.get();
         let same_wave = previous.is_some_and(|deadline| deadline > now);
-        let retries = self.consecutive.get();
-        if !same_wave && retries >= 3 {
-            return Err(error);
+        let attempt = self.consecutive.get() + u32::from(!same_wave);
+        if attempt > cause.limit() {
+            return Err(io::Error::other(format!(
+                "{error}. Stopped after {} retries",
+                cause.limit()
+            )));
         }
-        let seconds = delay.max(1 << retries);
+        let seconds = cause.delay(attempt);
         let deadline = now + Duration::from_secs(seconds);
-        self.until
-            .set(Some(previous.map_or(deadline, |old| old.max(deadline))));
-        if !same_wave {
-            self.consecutive.set(retries + 1);
+        if previous.is_none_or(|old| deadline > old) {
+            self.until.set(Some(deadline));
+            self.connections.record_wait(deadline, cause, attempt, true);
+            self.consecutive.set(attempt);
             eprintln!(
-                "\nHTTP 429. Waiting at least {seconds}s before continuing one range at a time."
+                "\n{error}. Retry {attempt}/{} in {seconds}s, one range at a time.",
+                cause.limit()
             );
         }
         Ok(())
+    }
+}
+
+fn shared_cooldown(response: &Response) -> bool {
+    match response.status().as_u16() {
+        429 | 503 => true,
+        408 | 500 | 502 | 504 => response.headers().contains_key(RETRY_AFTER),
+        _ => false,
     }
 }
 
@@ -279,6 +291,7 @@ pub(super) async fn run(
     connections: &Connections,
     progress: &mut Progress<'_>,
     send: &impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
+    budget: &mut Budget,
 ) -> io::Result<Option<(u64, Option<u64>, u64)>> {
     if let Some(saved) = &part.saved {
         let bytes: u64 = saved
@@ -295,10 +308,9 @@ pub(super) async fn run(
         until: Cell::new(None),
         consecutive: Cell::new(0),
     };
-    let mut retries = 0;
     let version = loop {
         let _permit = gate.enter().await?;
-        let _request = connections.enter();
+        let request_slot = connections.enter();
         let get = request(client, url, None).header(RANGE, "bytes=0-0");
         let result = match interrupt::wait(send(get)).await? {
             Ok(response) if response.status() == StatusCode::OK => {
@@ -307,25 +319,27 @@ pub(super) async fn run(
                 match receive(response, part, false, progress).await {
                     Ok(done) => return Ok(Some(done)),
                     Err(failure) => {
-                        backoff(failure, &mut retries).await?;
+                        drop(request_slot);
+                        budget.backoff(failure, part.offset()?, connections).await?;
                         return Ok(None);
                     }
                 }
             }
-            Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+            Ok(response) if shared_cooldown(&response) => {
                 gate.throttle(&response)?;
                 continue;
             }
             Ok(response) => probe(response).await,
             Err(e) => Err(e.into()),
         };
+        drop(request_slot);
         match result {
             Ok(Some(v)) => {
                 gate.consecutive.set(0);
                 break v;
             }
             Ok(None) => return Ok(None),
-            Err(failure) => backoff(failure, &mut retries).await?,
+            Err(failure) => budget.backoff(failure, part.offset()?, connections).await?,
         }
     };
     let size = version.size;
@@ -495,7 +509,7 @@ async fn worker(
     shared: &RefCell<&mut State<'_, '_>>,
 ) -> io::Result<bool> {
     let mut span = shared.borrow().pieces[index].remaining();
-    let mut retries = 0;
+    let mut budget = Budget::new(span.start);
     loop {
         let permit = gate.enter().await?;
         let serial = gate.until.get().is_some();
@@ -511,7 +525,7 @@ async fn worker(
                 gate.pressure.set(true);
             }
             match response.status() {
-                StatusCode::TOO_MANY_REQUESTS => {
+                _ if shared_cooldown(&response) => {
                     gate.throttle(&response)?;
                     return Ok(RangeOutcome::Throttled);
                 }
@@ -558,7 +572,10 @@ async fn worker(
                     return Ok(RangeOutcome::Complete);
                 }
             }
-            Err(Failure::Retry(io::Error::other("truncated segment"), 0))
+            Err(Failure::Retry(
+                io::Error::other("truncated segment"),
+                Cause::Network,
+            ))
         }
         .await;
         drop(request_slot);
@@ -577,7 +594,9 @@ async fn worker(
                 // and could bypass a server's Retry-After instruction.
                 gate.pressure.set(true);
                 shared.borrow_mut().pieces[index].retrying = true;
-                backoff(failure, &mut retries).await?;
+                budget
+                    .backoff(failure, span.start, gate.connections)
+                    .await?;
             }
         }
     }

@@ -1,11 +1,14 @@
 mod adaptive;
 mod parallel;
 mod refresh;
+mod retry;
 use crate::interrupt;
 use crate::partial::{Partial, Saved, fingerprint};
 pub(crate) use refresh::verify;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+pub use retry::RetryInfo;
+use retry::{Budget, Cause};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +19,7 @@ pub(crate) struct Connections {
     limit: usize,
     adaptive: bool,
     active: AtomicUsize,
+    waits: std::sync::Mutex<Vec<retry::Wait>>,
 }
 
 impl Connections {
@@ -24,6 +28,7 @@ impl Connections {
             limit,
             adaptive,
             active: AtomicUsize::new(0),
+            waits: Default::default(),
         }
     }
 
@@ -91,15 +96,33 @@ async fn download_with_policy(
     let client = client()?;
     let mut part = Partial::open(&url, output)?;
     let result = async {
+        let mut budget = Budget::new(part.offset()?);
         if part.segmented() || (connections.limit > 1 && part.saved.is_none()) {
-            if let Some(done) =
-                parallel::run(&client, &url, &mut part, connections, &mut progress, &send).await?
+            if let Some(done) = parallel::run(
+                &client,
+                &url,
+                &mut part,
+                connections,
+                &mut progress,
+                &send,
+                &mut budget,
+            )
+            .await?
             {
                 return Ok(done);
             }
             eprintln!("Using a single full download instead.");
         }
-        transfer(&client, &url, &mut part, connections, &mut progress, send).await
+        transfer(
+            &client,
+            &url,
+            &mut part,
+            connections,
+            &mut progress,
+            send,
+            &mut budget,
+        )
+        .await
     }
     .await
     .and_then(|(bytes, size, offset)| {
@@ -118,7 +141,7 @@ async fn download_with_policy(
 #[derive(Debug)]
 enum Failure {
     Stop(io::Error),
-    Retry(io::Error, u64),
+    Retry(io::Error, Cause),
 }
 
 impl From<io::Error> for Failure {
@@ -160,7 +183,7 @@ impl From<reqwest::Error> for Failure {
         };
         let error = io::Error::other(format!("{phase}: {}", error_chain(&error.without_url())));
         if transient {
-            Self::Retry(error, 0)
+            Self::Retry(error, Cause::Network)
         } else {
             Self::Stop(error)
         }
@@ -174,33 +197,17 @@ fn status_error(response: &Response) -> Failure {
         StatusCode::UNAUTHORIZED => "authentication required",
         StatusCode::NOT_FOUND => "file not found",
         StatusCode::TOO_MANY_REQUESTS => "rate limited",
+        StatusCode::SERVICE_UNAVAILABLE => "service unavailable",
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => "request timed out",
+        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => "temporary server error",
         StatusCode::PARTIAL_CONTENT => "unexpected partial response",
         _ => "expected a complete file response",
     };
     let error = io::Error::other(format!("HTTP {status}: {reason}"));
     if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
-        match response.headers().get(RETRY_AFTER) {
-            None => return Failure::Retry(error, 0),
-            Some(value) => {
-                if let Some(delay @ 0..=60) = value.to_str().ok().and_then(|s| s.parse().ok()) {
-                    return Failure::Retry(error, delay);
-                }
-            }
-        }
+        return retry::http_failure(response, error);
     }
     Failure::Stop(error)
-}
-
-async fn backoff(failure: Failure, retries: &mut u32) -> io::Result<()> {
-    match failure {
-        Failure::Retry(error, delay) if *retries < 3 => {
-            let seconds = delay.max(1 << *retries);
-            *retries += 1;
-            eprintln!("\n{error}. Retry {retries}/3 in {seconds}s.");
-            interrupt::wait(tokio::time::sleep(Duration::from_secs(seconds))).await
-        }
-        Failure::Stop(e) | Failure::Retry(e, _) => Err(e),
-    }
 }
 
 async fn transfer(
@@ -210,8 +217,8 @@ async fn transfer(
     connections: &Connections,
     progress: &mut Progress<'_>,
     mut send: impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
+    budget: &mut Budget,
 ) -> io::Result<(u64, Option<u64>, u64)> {
-    let mut retries = 0;
     loop {
         let result = {
             let _request = connections.enter();
@@ -219,7 +226,7 @@ async fn transfer(
         };
         match result {
             Ok(done) => return Ok(done),
-            Err(failure) => backoff(failure, &mut retries).await?,
+            Err(failure) => budget.backoff(failure, part.offset()?, connections).await?,
         }
     }
 }
@@ -348,7 +355,7 @@ async fn receive(
         if expected != bytes {
             return Err(Failure::Retry(
                 io::Error::other(format!("received {bytes} of {expected} bytes")),
-                0,
+                Cause::Network,
             ));
         }
     }

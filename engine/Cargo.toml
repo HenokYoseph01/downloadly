@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+httpdate = "1.0"
 thiserror = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

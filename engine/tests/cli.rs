@@ -92,7 +92,21 @@ fn publishes_only_complete_http_downloads() {
         ("200 OK", 8, "file.txt:"),
     ] {
         let response = format!("HTTP/1.1 {status}\r\nContent-Length: {size}\r\n\r\nhello");
-        let result = serve(&dir, response.into_bytes());
+        // End the truncated response case with a permanent error. The full
+        // outage window is tested with a paused clock in the downloader.
+        let result = if size == 8 {
+            let (result, requests) = serve_sequence(
+                &dir,
+                vec![
+                    response.into_bytes(),
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                ],
+            );
+            assert_eq!(requests.len(), 2);
+            result
+        } else {
+            serve(&dir, response.into_bytes())
+        };
         assert!(!result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.contains(message), "{stderr}");

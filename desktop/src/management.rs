@@ -266,6 +266,7 @@ mod tests {
             status: Status::Paused,
             connections: 1,
             active_connections: None,
+            retry: None,
             priority: 0,
             bytes: 8,
             size: Some(8),

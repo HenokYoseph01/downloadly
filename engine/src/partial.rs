@@ -110,11 +110,24 @@ impl Partial {
                 Err(e) => return Err(e),
             }
         };
-        // SAFETY: the file owns this live descriptor throughout the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::other(
-                "partial file is locked by another download",
-            ));
+        // A helper forked during a transfer can retain the old descriptor
+        // until exec. Give it a few milliseconds on immediate reopen. Never
+        // force-unlock a descriptor that may still have a write in flight.
+        for attempt in 0..=4 {
+            // SAFETY: the file owns this live descriptor throughout the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            if attempt == 4 {
+                return Err(io::Error::other(
+                    "partial file is locked by another download",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
         }
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || output.try_exists()? {

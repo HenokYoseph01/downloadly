@@ -418,7 +418,14 @@ fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
             _ if job.status == Status::Completed => "100.0%".into(),
             _ => "-".into(),
         };
-        let err = job.error.map(|s| format!(" ({s})")).unwrap_or_default();
+        let err = if let Some(wait) = job.retry {
+            format!(
+                " ({} · retry {}/{} in {}s)",
+                wait.reason, wait.attempt, wait.limit, wait.seconds
+            )
+        } else {
+            job.error.map(|s| format!(" ({s})")).unwrap_or_default()
+        };
         let conns = job
             .active_connections
             .map_or_else(|| "-".to_owned(), |n| format!("{n}/{}", job.connections));

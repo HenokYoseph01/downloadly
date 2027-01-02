@@ -311,3 +311,113 @@ fn shows_non_io_causes_without_nested_urls() {
         "error sending request: connection closed before message completed"
     );
 }
+
+#[test]
+fn retry_after_accepts_dates_and_rejects_unreasonable_delays() {
+    for (header, expected) in [
+        ("60", Some(60)),
+        ("Fri, 01 Jan 2027 00:00:12 GMT", Some(12)),
+        ("Thu, 31 Dec 2026 23:59:55 GMT", Some(0)),
+        ("Fri, 01 Jan 2027 00:01:01 GMT", None),
+        ("61", None),
+        ("-1", None),
+        ("invalid", None),
+    ] {
+        let reply = response(503)
+            .header(reqwest::header::DATE, "Fri, 01 Jan 2027 00:00:00 GMT")
+            .header(RETRY_AFTER, header)
+            .body("")
+            .unwrap()
+            .into();
+        match status_error(&reply) {
+            Failure::Retry(_, Cause::Http { status: 503, after }) => {
+                assert_eq!(Some(after), expected)
+            }
+            Failure::Stop(e) => {
+                assert_eq!(expected, None);
+                assert!(e.to_string().contains("Retry-After"));
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_retries_recover_after_progress_but_repeated_prefixes_stop() {
+    let plan = Connections::new(1, true);
+    let mut budget = Budget::new(500);
+    let dropped = || Failure::Retry(io::Error::other("dropped"), Cause::Network);
+    for offset in [500, 500 + 1024 * 1024] {
+        let start = tokio::time::Instant::now();
+        for _ in 0..6 {
+            budget.backoff(dropped(), offset, &plan).await.unwrap();
+        }
+        assert_eq!(start.elapsed().as_secs(), 63);
+        assert!(plan.retry_info().is_none());
+        assert!(budget.backoff(dropped(), offset, &plan).await.is_err());
+        // The network came back but the server still needs a short cooldown.
+        let busy = || status_error(&response(503).body("").unwrap().into());
+        for _ in 0..3 {
+            budget.backoff(busy(), offset, &plan).await.unwrap();
+        }
+        assert!(budget.backoff(busy(), offset, &plan).await.is_err());
+        assert!(budget.backoff(dropped(), 0, &plan).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_outage_resumes_from_the_saved_prefix() {
+    let f = Fixture::new();
+    let calls = std::cell::Cell::new(0);
+    download_with(URL, &f.output(), 1, ignore, async |builder| {
+        let req = builder.build().unwrap();
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            return Ok(response(200)
+                .header(ETAG, TAG)
+                .body(reqwest::Body::wrap(DroppedBody(false)))
+                .unwrap()
+                .into());
+        }
+        assert_eq!(req.headers()[RANGE], "bytes=2-");
+        assert_eq!(req.headers()[IF_RANGE], TAG);
+        if calls.get() <= 5 {
+            let error = reqwest::Body::wrap(DroppedBody(true));
+            return Ok(response(206)
+                .header(CONTENT_RANGE, "bytes 2-4/5")
+                .body(error)
+                .unwrap()
+                .into());
+        }
+        Ok(response(206)
+            .header(CONTENT_RANGE, "bytes 2-4/5")
+            .body("llo")
+            .unwrap()
+            .into())
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.get(), 6);
+    assert_eq!(fs::read(f.output()).unwrap(), b"hello");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignored_probe_and_full_download_share_the_network_budget() {
+    let f = Fixture::new();
+    let calls = std::cell::Cell::new(0);
+    let result = download_with(URL, &f.output(), 8, ignore, async |builder| {
+        assert_eq!(
+            builder.build().unwrap().headers().contains_key(RANGE),
+            calls.get() == 0
+        );
+        calls.set(calls.get() + 1);
+        Ok(response(200)
+            .body(reqwest::Body::wrap(DroppedBody(false)))
+            .unwrap()
+            .into())
+    })
+    .await;
+    assert!(result.unwrap_err().to_string().contains("6 retries"));
+    assert_eq!(calls.get(), 7);
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
+}

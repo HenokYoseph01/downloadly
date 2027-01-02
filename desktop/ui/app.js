@@ -226,13 +226,16 @@ function makeRow(job) {
   row.update = (j) => {
     check.checked = selection.has(j.id)
     row.classList.toggle('selected', check.checked)
+    const wait = j.status === 'Running' && j.retry
     const [label, glyph, tone] = verifying.has(j.id)
       ? ['Verifying…', 'retry', 'var(--accent)']
-      : states[j.status]
+      : wait
+        ? [`Retry in ${Number(wait.seconds)}s`, 'retry', 'var(--peach)']
+        : states[j.status]
     const [, kind, color] = typeOf(j)
     const pct = j.size ? Math.min(100, (100 * j.bytes) / j.size) : null
     const running = j.status === 'Running'
-    const rate = rates.get(j.id)?.speed || 0
+    const rate = wait ? 0 : rates.get(j.id)?.speed || 0
     file.style.setProperty('--tone', color)
     file.firstChild.innerHTML = icon(kind)
     file.title = pathOf(j)
@@ -243,9 +246,11 @@ function makeRow(job) {
         : format(j.bytes) +
           ' / ' +
           format(j.size) +
-          (running && j.active_connections != null && j.connections > 1
-            ? ' · ' + j.active_connections + '/' + j.connections + ' connections'
-            : '')
+          (wait
+            ? ` · ${wait.reason} · Retry ${wait.attempt}/${wait.limit}`
+            : running && j.active_connections != null && j.connections > 1
+              ? ' · ' + j.active_connections + '/' + j.connections + ' connections'
+              : '')
     progress.style.setProperty('--tone', tone || 'var(--muted)')
     const partial = running || j.status === 'Paused'
     progress.innerHTML =
@@ -256,9 +261,9 @@ function makeRow(job) {
       '</div>'
     if (partial) {
       const bar = document.createElement('div')
-      bar.className = 'track' + (running && !j.size ? ' unknown' : '')
+      bar.className = 'track' + (running && !wait && !j.size ? ' unknown' : '')
       bar.append(document.createElement('i'))
-      bar.firstChild.style.width = (pct ?? (running ? 25 : 0)) + '%'
+      bar.firstChild.style.width = (pct ?? (running && !wait ? 25 : 0)) + '%'
       progress.append(bar)
     }
     speed.textContent = running && rate ? format(rate, true) : '—'
@@ -439,6 +444,10 @@ function details(id) {
   modal('Download details')
   describe('File', nameOf(job))
   describe('Job', id + ' · ' + states[job.status][0])
+  if (job.retry) {
+    const { reason, attempt, limit } = job.retry
+    describe('Retry', `${reason} · Attempt ${attempt} of ${limit}`)
+  }
   describe('Source', job.source)
   describe('Location', pathOf(job))
   describe('Size', format(job.bytes) + ' / ' + format(job.size))

@@ -56,6 +56,9 @@ pub struct Job {
     /// Live admitted requests, available only from the worker running the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_connections: Option<usize>,
+    /// Live retry waits are scoped to the current transfer and never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<crate::RetryInfo>,
     pub priority: i32,
     pub bytes: u64,
     pub size: Option<u64>,
@@ -604,6 +607,7 @@ impl Store {
                     status,
                     connections: r.get(3)?,
                     active_connections: None,
+                    retry: None,
                     priority: r.get(4)?,
                     bytes: r.get(5)?,
                     size: r.get(6)?,
