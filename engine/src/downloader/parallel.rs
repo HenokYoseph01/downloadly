@@ -223,7 +223,9 @@ impl State<'_, '_> {
         piece.written += chunk.len() as u64;
         self.received += chunk.len() as u64;
         (self.progress)(self.received, Some(self.total), self.offset, false);
-        if self.received - self.checkpoint_at >= 16 * 1024 * 1024 {
+        // The scheduler syncs the final map before verification. Avoid
+        // syncing the same bytes twice when a file ends on a checkpoint.
+        if self.received < self.total && self.received - self.checkpoint_at >= 16 * 1024 * 1024 {
             self.save()?;
         }
         Ok(())

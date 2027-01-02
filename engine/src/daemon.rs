@@ -25,6 +25,9 @@ pub fn state_dir() -> Result<PathBuf> {
 }
 
 const SOCKET: &str = "control.sock";
+/// Bump when an idle service should pick up new download behavior.
+/// Releases before adaptive fast trials report revision zero by default.
+pub const ENGINE_REVISION: u32 = 1;
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_REPLY: u64 = 32 * 1024 * 1024;
 
@@ -80,6 +83,8 @@ pub enum Reply {
         supports_palettes: bool,
         #[serde(default)]
         supports_recovery: bool,
+        #[serde(default)]
+        engine_revision: u32,
     },
     Added {
         id: i64,
@@ -265,6 +270,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             supports_adaptive_connections: true,
             supports_palettes: true,
             supports_recovery: true,
+            engine_revision: ENGINE_REVISION,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -481,9 +487,9 @@ async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
         Some(Reply::Status {
             pid: actual,
             jobs,
-            supports_recovery: false,
+            engine_revision,
             ..
-        }) if actual == pid => Some(jobs),
+        }) if actual == pid && engine_revision < ENGINE_REVISION => Some(jobs),
         _ => None,
     })
 }

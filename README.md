@@ -535,12 +535,17 @@ can increase overhead and do not guarantee higher speeds.
 For direct files that support byte ranges, LinuxIDM starts with up to two
 requests. It avoids splitting small files into pieces smaller than 1 MiB.
 The controller measures the total bytes written per second, excluding bytes
-saved on earlier attempts. When there is enough work left, it tests one more
-request for two seconds. A gain of at least 10% keeps that extra slot. If
+saved on earlier attempts. At 8 MiB/s or faster it can take its first sample
+after 250 ms and test an extra request for 500 ms. Slower links get a full
+second for the first sample and two seconds per trial. Trials require enough
+remaining data. A gain of at least 10% keeps the extra slot. If
 the gain is smaller, the target drops back and new trials wait eight seconds.
 
 Slow response headers, transient errors or sustained loss of speed can
-halve the target. Active requests may finish while the count drops. New
+halve the target. With two slots, if one request retries while the other
+makes progress, LinuxIDM can keep both slots and pause growth for eight
+seconds. Another failure during that pause reduces the target to one.
+Active requests may finish while the count drops. New
 trials pause near the configured speed cap. A shared cooldown takes priority
 over scaling and forces serial requests when it ends.
 
@@ -630,19 +635,32 @@ These local checks do not authenticate the publisher's original file.
 
 ### Compare speeds
 
-To compare limits of 1, 2, 4 and 8 on your own network, use Python 3.11+
-from `engine/`. This downloads the same file **four times** (about 400 MB
-for this example), checks that all four SHA-256 digests match and removes
-temporary files. Watch for fallback messages when interpreting results.
+From the project root, run a short comparison with Python 3.11+, GNU time
+(`/usr/bin/time`) and Cargo. The script builds the release CLI and uses a
+temporary local server and isolated queues. No public download is needed.
 
 ```sh
-python3 benchmark.py 'https://proof.ovh.net/files/100Mb.dat'
+python3 engine/benchmark.py --size-mib 8 --rate 8
+```
+
+This compares adaptive and fixed limits with installed copies of curl, wget
+and aria2c. It tests clean transfers and a dropped response, checks every
+file against the original SHA-256 and reports speed, CPU time and peak memory.
+See [benchmark results and options](engine/BENCHMARKS.md) for the full run.
+
+To compare LinuxIDM limits of 1, 2, 4 and 8 on your own network, supply a
+stable direct URL. This downloads the file **four times** (about 400 MB for
+this example) and checks the copies against the first download. The server
+may limit requests or force single-stream fallback.
+
+```sh
+python3 engine/benchmark.py 'https://proof.ovh.net/files/100Mb.dat'
 ```
 
 For a synthetic test with a simulated 8 MiB/s limit per request, run
 
 ```sh
-cargo test --offline --lib benchmark_connections -- --ignored --nocapture
+cargo test --manifest-path engine/Cargo.toml --offline --lib benchmark_connections -- --ignored --nocapture
 ```
 
 ## Interrupt and resume

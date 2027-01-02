@@ -309,7 +309,7 @@ async fn upgrade_waits_for_idle_and_loads_preferences_saved_while_waiting() {
                 .unwrap();
             let response = match serde_json::from_str::<Request>(&line).unwrap() {
                 Request::Status => {
-                    json!({"result":"status","pid":pid,"jobs":3,"supports_youtube":true,"supports_dynamic_ranges":true})
+                    json!({"result":"status","pid":pid,"jobs":3,"supports_youtube":true,"supports_dynamic_ranges":true,"supports_recovery":true})
                 }
                 Request::List => {
                     polls += 1;

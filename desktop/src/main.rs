@@ -33,9 +33,12 @@ async fn read_snapshot(dir: &Path, directory: PathBuf) -> Result<Snapshot> {
         Some(Reply::Status {
             pid,
             jobs,
-            supports_recovery,
+            engine_revision,
             ..
-        }) => (Some(jobs), (!supports_recovery).then_some(pid)),
+        }) => (
+            Some(jobs),
+            (engine_revision < daemon::ENGINE_REVISION).then_some(pid),
+        ),
         None => (None, None),
         _ => return Err(ManagerError::Invalid("Unexpected service status".into())),
     };

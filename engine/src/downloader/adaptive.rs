@@ -5,14 +5,24 @@ use tokio::time::Instant;
 
 const SAMPLE: Duration = Duration::from_secs(1);
 const TRIAL: Duration = Duration::from_secs(2);
+const EARLY_SAMPLE: Duration = Duration::from_millis(250);
+const FAST_TRIAL: Duration = Duration::from_millis(500);
 const COOLDOWN: Duration = Duration::from_secs(8);
 const MIB: u64 = 1024 * 1024;
+const FAST_RATE: f64 = (8 * MIB) as f64;
+
+// At 8 MiB/s even a short trial observes at least 4 MiB at the current
+// rate. Give slower links more time to distinguish gains from jitter.
+fn trial_duration(rate: f64) -> Duration {
+    if rate >= FAST_RATE { FAST_TRIAL } else { TRIAL }
+}
 
 pub(super) struct Controller {
     pub maximum: usize,
     pub target: usize,
     last: Instant,
     bytes: u64,
+    initial: bool,
     // Rate before the most recent one-slot increase.
     trial: Option<f64>,
     baseline: Option<f64>,
@@ -38,6 +48,7 @@ impl Controller {
             target: if adaptive { maximum.min(2) } else { maximum },
             last: now,
             bytes: 0,
+            initial: true,
             trial: None,
             baseline: None,
             slow: false,
@@ -46,7 +57,12 @@ impl Controller {
     }
 
     pub fn deadline(&self) -> Instant {
-        self.last + if self.trial.is_some() { TRIAL } else { SAMPLE }
+        let interval = if self.initial {
+            EARLY_SAMPLE
+        } else {
+            self.trial.map_or(SAMPLE, trial_duration)
+        };
+        self.last + interval
     }
 
     fn reduce(&mut self, target: usize, reason: &'static str) -> Option<&'static str> {
@@ -71,9 +87,24 @@ impl Controller {
     ) -> Option<&'static str> {
         let now = Instant::now();
         let rate = (bytes - self.bytes) as f64 / (now - self.last).as_secs_f64();
+        if self.initial {
+            self.initial = false;
+            // Retain the entire first second for slower links. An early
+            // pressure signal must still prevent any new trials.
+            if !pressure && now - self.last < SAMPLE && rate < FAST_RATE {
+                return None;
+            }
+        }
         self.last = now;
         self.bytes = bytes;
         if pressure {
+            // A sleeping range retains its slot and retry budget. With one
+            // other request making progress, cutting two slots to one would
+            // idle the healthy slot as soon as its current piece completes.
+            // Freeze growth on the first such event, reduce on another.
+            if self.target == 2 && active == 1 && rate > 0.0 && now >= self.hold_until {
+                return self.reduce(2, "isolated retry");
+            }
             return self.reduce(self.target.div_ceil(2), "slow response or retry");
         }
         if active != self.target {
@@ -101,7 +132,7 @@ impl Controller {
         if now < self.hold_until
             || self.target >= self.maximum
             || remaining < (self.target as u64 + 1) * MIB
-            || remaining as f64 <= rate * TRIAL.as_secs_f64()
+            || remaining as f64 <= rate * trial_duration(rate).as_secs_f64()
             || (cap != 0 && rate >= cap as f64 * 0.9)
         {
             return None;
@@ -116,6 +147,50 @@ impl Controller {
 mod tests {
     use super::*;
     use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_transfers_probe_early_but_still_require_a_gain() {
+        let mut c = Controller::new(8, 32 * MIB, true);
+        assert_eq!(c.deadline(), Instant::now() + EARLY_SAMPLE);
+        advance(EARLY_SAMPLE).await;
+        c.sample(4 * MIB, 28 * MIB, 2, false, 0);
+        assert_eq!(c.target, 3);
+        assert_eq!(c.deadline(), Instant::now() + FAST_TRIAL);
+        advance(FAST_TRIAL).await;
+        c.sample(12 * MIB, 20 * MIB, 3, false, 0);
+        assert_eq!(c.target, 2);
+        advance(SAMPLE).await;
+        c.sample(20 * MIB, 12 * MIB, 2, false, 0);
+        assert_eq!(c.target, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_start_preserves_the_whole_sample_and_longer_trial() {
+        let mut c = Controller::new(8, 32 * MIB, true);
+        let start = Instant::now();
+        advance(EARLY_SAMPLE).await;
+        c.sample(MIB, 31 * MIB, 2, false, 0);
+        assert_eq!(c.target, 2);
+        assert_eq!(c.deadline(), start + SAMPLE);
+        advance(SAMPLE - EARLY_SAMPLE).await;
+        c.sample(4 * MIB, 28 * MIB, 2, false, 0);
+        assert_eq!(c.target, 3);
+        assert_eq!(c.deadline(), Instant::now() + TRIAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_retry_keeps_healthy_slot_but_repeat_pressure_reduces() {
+        let mut c = Controller::new(8, 64 * MIB, true);
+        advance(EARLY_SAMPLE).await;
+        c.sample(2 * MIB, 62 * MIB, 1, true, 0);
+        assert_eq!(c.target, 2);
+        advance(SAMPLE).await;
+        c.sample(14 * MIB, 50 * MIB, 2, false, 0);
+        assert_eq!(c.target, 2);
+        advance(SAMPLE).await;
+        c.sample(18 * MIB, 46 * MIB, 1, true, 0);
+        assert_eq!(c.target, 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn probes_growth_then_stops_on_a_plateau_and_respects_cooldown() {
