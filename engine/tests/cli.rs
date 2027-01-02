@@ -12,6 +12,9 @@ fn run(dir: &Path, url: &str) -> Output {
         .env("XDG_STATE_HOME", dir)
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
+        // These fixtures exercise a single GET, including rejection of
+        // unsolicited 206 responses. Never send a range probe first.
+        .args(["--connections", "1"])
         .arg(url)
         .output()
         .unwrap()

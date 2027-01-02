@@ -1,3 +1,4 @@
+mod adaptive;
 mod parallel;
 mod refresh;
 use crate::interrupt;
@@ -7,8 +8,42 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RET
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufWriter};
+
+pub(crate) struct Connections {
+    limit: usize,
+    adaptive: bool,
+    active: AtomicUsize,
+}
+
+impl Connections {
+    pub fn new(limit: usize, adaptive: bool) -> Self {
+        Self {
+            limit,
+            adaptive,
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn enter(&self) -> ActiveRequest<'_> {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        ActiveRequest(self)
+    }
+}
+
+// Dropping a response for redistribution or fallback also releases its count.
+struct ActiveRequest<'a>(&'a Connections);
+impl Drop for ActiveRequest<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 type Progress<'a> = dyn FnMut(u64, Option<u64>, u64, bool) + 'a;
 
@@ -18,10 +53,19 @@ pub async fn download(
     connections: usize,
     progress: impl FnMut(u64, Option<u64>, u64, bool),
 ) -> io::Result<u64> {
-    if !(1..=crate::MAX_CONNECTIONS).contains(&connections) {
+    configured(url, output, &Connections::new(connections, true), progress).await
+}
+
+pub(crate) async fn configured(
+    url: &str,
+    output: &Path,
+    connections: &Connections,
+    progress: impl FnMut(u64, Option<u64>, u64, bool),
+) -> io::Result<u64> {
+    if !(1..=crate::MAX_CONNECTIONS).contains(&connections.limit) {
         return Err(io::Error::other("invalid connection limit"));
     }
-    download_with(url, output, connections, progress, RequestBuilder::send).await
+    download_with_policy(url, output, connections, progress, RequestBuilder::send).await
 }
 
 fn client() -> io::Result<Client> {
@@ -33,10 +77,10 @@ fn client() -> io::Result<Client> {
         .map_err(io::Error::other)
 }
 
-async fn download_with(
+async fn download_with_policy(
     url: &str,
     output: &Path,
-    connections: usize,
+    connections: &Connections,
     mut progress: impl FnMut(u64, Option<u64>, u64, bool),
     send: impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
 ) -> io::Result<u64> {
@@ -47,7 +91,7 @@ async fn download_with(
     let client = client()?;
     let mut part = Partial::open(&url, output)?;
     let result = async {
-        if part.segmented() || (connections > 1 && part.saved.is_none()) {
+        if part.segmented() || (connections.limit > 1 && part.saved.is_none()) {
             if let Some(done) =
                 parallel::run(&client, &url, &mut part, connections, &mut progress, &send).await?
             {
@@ -55,7 +99,7 @@ async fn download_with(
             }
             eprintln!("Using a single full download instead.");
         }
-        transfer(&client, &url, &mut part, &mut progress, send).await
+        transfer(&client, &url, &mut part, connections, &mut progress, send).await
     }
     .await
     .and_then(|(bytes, size, offset)| {
@@ -163,12 +207,17 @@ async fn transfer(
     client: &Client,
     url: &Url,
     part: &mut Partial,
+    connections: &Connections,
     progress: &mut Progress<'_>,
     mut send: impl AsyncFnMut(RequestBuilder) -> reqwest::Result<Response>,
 ) -> io::Result<(u64, Option<u64>, u64)> {
     let mut retries = 0;
     loop {
-        match attempt(client, url, part, progress, &mut send).await {
+        let result = {
+            let _request = connections.enter();
+            attempt(client, url, part, progress, &mut send).await
+        };
+        match result {
             Ok(done) => return Ok(done),
             Err(failure) => backoff(failure, &mut retries).await?,
         }

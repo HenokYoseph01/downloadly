@@ -20,6 +20,7 @@ pub enum Accent {
 pub struct Preferences {
     pub directory: Option<PathBuf>,
     pub connections: usize,
+    pub adaptive_connections: bool,
     pub jobs: usize,
     pub speed_kbps: u32,
     pub auto_start: bool,
@@ -36,7 +37,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             directory: None,
-            connections: 1,
+            connections: 8,
+            adaptive_connections: true,
             jobs: 2,
             speed_kbps: 0,
             auto_start: true,

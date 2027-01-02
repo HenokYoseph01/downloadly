@@ -53,6 +53,9 @@ pub struct Job {
     pub video_height: Option<u32>,
     pub status: Status,
     pub connections: usize,
+    /// Live admitted requests, available only from the worker running the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_connections: Option<usize>,
     pub priority: i32,
     pub bytes: u64,
     pub size: Option<u64>,
@@ -600,6 +603,7 @@ impl Store {
                     output: OsString::from_vec(r.get(1)?).into(),
                     status,
                     connections: r.get(3)?,
+                    active_connections: None,
                     priority: r.get(4)?,
                     bytes: r.get(5)?,
                     size: r.get(6)?,

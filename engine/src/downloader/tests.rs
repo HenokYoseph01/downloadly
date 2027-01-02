@@ -51,6 +51,24 @@ fn response(status: u16) -> http::response::Builder {
 
 fn ignore(_: u64, _: Option<u64>, _: u64, _: bool) {}
 
+// Protocol tests and the fixed-concurrency benchmark request exact fan-out.
+async fn download_with(
+    url: &str,
+    output: &Path,
+    connections: usize,
+    progress: impl FnMut(u64, Option<u64>, u64, bool),
+    send: impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
+) -> io::Result<u64> {
+    download_with_policy(
+        url,
+        output,
+        &Connections::new(connections, false),
+        progress,
+        send,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn resumes_after_reopening_and_publishes_exact_bytes() {
     let f = Fixture::new();

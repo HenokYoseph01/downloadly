@@ -136,12 +136,17 @@ pub fn settings(app: AppHandle) -> Result<Settings, String> {
 async fn persist(dir: &Path, preferences: Preferences) -> linuxidm::Result<()> {
     let manager = DownloadManager::open(dir)?;
     let old = manager.preferences()?;
-    let live_change = (old.jobs, old.speed_kbps, old.notifications)
-        != (
-            preferences.jobs,
-            preferences.speed_kbps,
-            preferences.notifications,
-        );
+    let live_change = (
+        old.jobs,
+        old.speed_kbps,
+        old.notifications,
+        old.adaptive_connections,
+    ) != (
+        preferences.jobs,
+        preferences.speed_kbps,
+        preferences.notifications,
+        preferences.adaptive_connections,
+    );
     // Desktop-only preferences never require an IPC call. A legacy worker
     // can't accept Configure, so its successor loads the saved settings.
     if live_change

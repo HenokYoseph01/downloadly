@@ -51,6 +51,12 @@ impl Limiter {
     }
 }
 
+pub(crate) fn bytes_per_second() -> u64 {
+    LIMITER
+        .try_with(|limiter| limiter.rate.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
 pub(crate) async fn grant(remaining: usize) -> io::Result<usize> {
     match LIMITER.try_with(Arc::clone) {
         Ok(limiter) => interrupt::wait(limiter.grant(remaining)).await,

@@ -81,7 +81,7 @@ timing starts with their first attempt after the upgrade.
 ### Background service updates
 
 The desktop applies settings live when the running service supports them.
-If it finds a service without dynamic range support, it waits for all running
+If it finds a service without adaptive connection support, it waits for all running
 and queued downloads to finish or be paused, then replaces the service using
 the updated desktop executable. This continues even if you close the window.
 You can save preferences while waiting. Paused jobs stay paused and a stopped
@@ -94,15 +94,20 @@ executable has been replaced. The app does not download or install updates.
 ### Preferences
 
 Click the gear at the bottom left or press **Ctrl+,**. Save changes to apply
-them across restarts. The defaults keep the dark theme with one connection
-per file, two simultaneous downloads and unlimited speed.
+them across restarts. A new installation uses the dark theme, adaptive
+connections with a maximum of eight per file, two simultaneous downloads
+and unlimited speed. Existing connection limits are preserved.
 
 - **Color theme** offers Mint, Ocean, Iris, Rose, Crimson, Amber and Lime.
   Each color has a lighter shade for dark mode and a deeper shade for light
   mode. Toggle **Light theme** to preview both. **Cancel** or Escape
   restores the saved look.
-- The default folder and connection count prefill the new download form.
-  The CLI uses the connection count unless you pass `--connections`.
+- The default folder and connection limit prefill the new download form.
+  The CLI uses the limit unless you pass `--connections`.
+  **Adaptive connections** is enabled by default. A limit of 1 keeps a
+  single connection. To allow scaling, try a limit of 8. The switch applies
+  when a transfer starts or resumes. Existing jobs keep their own limits,
+  which you can change in **Edit download**.
   Relative CLI paths still use your current working directory.
 - **Simultaneous downloads** changes the service's job limit live. Lowering
   it allows current transfers to finish before more jobs start.
@@ -521,6 +526,36 @@ range or cannot provide a usable validator and size, the engine falls back
 to a single transfer. A server may throttle parallel requests. Higher limits
 can increase overhead and do not guarantee higher speeds.
 
+### Adaptive connections
+
+For direct files that support byte ranges, LinuxIDM starts with up to two
+requests. It avoids splitting small files into pieces smaller than 1 MiB.
+The controller measures the total bytes written per second, excluding bytes
+saved on earlier attempts. When there is enough work left, it tests one more
+request for two seconds. A gain of at least 10% keeps that extra slot. If
+the gain is smaller, the target drops back and new trials wait eight seconds.
+
+Slow response headers, transient errors or sustained loss of speed can
+halve the target. Active requests may finish while the count drops. New
+trials pause near the configured speed cap. HTTP 429 takes priority over
+all scaling decisions and forces serial requests after the cooldown.
+
+The desktop row and `linuxidm watch` show the service's live request count
+and the job's limit, such as `3/8`. These are concurrent HTTP requests.
+The transport may share a physical connection between requests. Each job
+adapts independently. Video extraction and streaming use their own settings.
+
+Turn off **Adaptive connections** to start with the full limit when
+possible. Server rate limits and range checks still apply. From the project
+root, try a local server that deliberately returns 429 on the fourth concurrent
+request. This test uses an isolated queue with default settings and verifies
+all 32 MiB before cleaning up.
+
+```sh
+cargo build --locked --manifest-path engine/Cargo.toml
+python3 engine/adaptive_demo.py
+```
+
 ### Dynamic range redistribution
 
 Workers write to separate parts of the same partial file. When a connection
@@ -556,7 +591,7 @@ These local checks do not authenticate the publisher's original file.
 
 ### Compare speeds
 
-To compare 1, 2, 4 and 8 connections on your own network, use Python 3.11+
+To compare limits of 1, 2, 4 and 8 on your own network, use Python 3.11+
 from `engine/`. This downloads the same file **four times** (about 400 MB
 for this example), checks that all four SHA-256 digests match and removes
 temporary files. Watch for fallback messages when interpreting results.

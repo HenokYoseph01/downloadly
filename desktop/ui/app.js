@@ -78,7 +78,7 @@ const search = $('input[type=search]')
 const info = $('#info')
 const add = $('#add')
 const prefs = $('#preferences')
-let config = { directory: null, connections: 1 }
+let config = { directory: null, connections: 8, adaptive_connections: true }
 
 const filters = [...library, ...types]
 let selected = library[0],
@@ -238,7 +238,12 @@ function makeRow(job) {
     file.querySelector('small').textContent =
       j.status === 'Completed'
         ? format(j.bytes) + (j.elapsed_ms == null ? '' : ' · ' + elapsed(j.elapsed_ms))
-        : format(j.bytes) + ' / ' + format(j.size)
+        : format(j.bytes) +
+          ' / ' +
+          format(j.size) +
+          (running && j.active_connections != null && j.connections > 1
+            ? ' · ' + j.active_connections + '/' + j.connections + ' connections'
+            : '')
     progress.style.setProperty('--tone', tone || 'var(--muted)')
     const partial = running || j.status === 'Paused'
     progress.innerHTML =
@@ -440,7 +445,10 @@ function details(id) {
     describe('Finished', new Date(job.finished_at * 1000).toLocaleString())
   if (job.video_height === 0) describe('Audio', 'Audio only · MKA')
   else if (job.video_height) describe('Video', job.video_height + 'p · MKV')
-  else describe('Connections', job.connections)
+  else {
+    describe('Connection limit', job.connections)
+    if (job.active_connections != null) describe('Active connections', job.active_connections)
+  }
   describe('Priority', job.priority)
   describe('Added', new Date(job.created_at * 1000).toLocaleString())
   if (job.error) describe('Error', job.error)
@@ -514,6 +522,15 @@ function applyPreferences(value) {
 }
 $('#palette').onchange = $('#light').onchange = () => applyAppearance(chosenAppearance())
 prefs.onclose = () => applyAppearance(config)
+function connectionHint() {
+  const max = $('#default-connections').valueAsNumber
+  $('#adaptive-hint').textContent = !$('#adaptive').checked
+    ? 'Use the full limit when possible. Server rate limits still apply.'
+    : max === 1
+      ? 'One connection is fixed. Raise the maximum to enable scaling. Try 8.'
+      : 'Adjust to speed and server load up to the limit. Applies on the next start or resume.'
+}
+$('#adaptive').onchange = $('#default-connections').oninput = connectionHint
 async function loadPreferences(show = false) {
   try {
     const value = await invoke('settings')
@@ -521,6 +538,8 @@ async function loadPreferences(show = false) {
     if (!show || document.querySelector('dialog[open]')) return
     $('#default-folder').value = config.directory || directory
     $('#default-connections').value = config.connections
+    $('#adaptive').checked = config.adaptive_connections !== false
+    connectionHint()
     // On first save, preserve the running service's --jobs override.
     $('#job-limit').value = !value.saved && online ? limit : config.jobs
     $('#speed-limit').value = config.speed_kbps
@@ -545,6 +564,7 @@ $('#preferences-form').onsubmit = async (event) => {
     preferences: {
       directory: $('#default-folder').value.trim(),
       connections: Number($('#default-connections').value),
+      adaptive_connections: $('#adaptive').checked,
       jobs: Number($('#job-limit').value),
       speed_kbps: Number($('#speed-limit').value),
       auto_start: $('#auto-start').checked,

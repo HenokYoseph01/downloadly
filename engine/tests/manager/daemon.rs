@@ -153,6 +153,8 @@ fn fills_spare_slot_while_first_transfer_is_stalled() {
     let data: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(data["jobs"][0]["status"], "Running");
     assert_eq!(data["jobs"][1]["status"], "Completed");
+    assert_eq!(data["jobs"][0]["active_connections"], 1);
+    assert!(data["jobs"][1].get("active_connections").is_none());
     f.run(&["cancel", "1"]);
     wait_until(|| f.run(&["history"]).contains("Cancelled"));
 }
@@ -300,7 +302,7 @@ async fn upgrade_waits_for_idle_and_loads_preferences_saved_while_waiting() {
                 .unwrap();
             let response = match serde_json::from_str::<Request>(&line).unwrap() {
                 Request::Status => {
-                    json!({"result":"status","pid":pid,"jobs":3,"supports_youtube":true})
+                    json!({"result":"status","pid":pid,"jobs":3,"supports_youtube":true,"supports_dynamic_ranges":true})
                 }
                 Request::List => {
                     polls += 1;

@@ -209,7 +209,7 @@ function editField(text, type, value, min, max) {
 function editDownload(job) {
   modal('Edit download')
   paragraph(nameOf(job))
-  const connections = editField('Connections', 'number', job.connections, 1, 16)
+  const connections = editField('Connection limit', 'number', job.connections, 1, 16)
   connections.disabled = job.video_height != null
   const priority = editField(
     'Priority · higher numbers start first',
@@ -221,7 +221,7 @@ function editDownload(job) {
   paragraph(
     job.video_height != null
       ? 'LinuxIDM manages video connections.'
-      : 'Changes apply on the next attempt. Existing partial files keep their original segment layout.',
+      : 'Changes apply on the next attempt. Set 1 for a single connection.',
   )
   action('Cancel', '', () => info.close())
   action('Save changes', 'primary', () => {

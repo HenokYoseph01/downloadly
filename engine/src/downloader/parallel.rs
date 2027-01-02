@@ -14,14 +14,15 @@ use tokio::time::{Instant, sleep_until};
 
 // Normal transfers hold shared permits. Once the host throttles us,
 // let active responses drain and admit only one request at a time.
-#[derive(Default)]
-struct RequestGate {
+struct RequestGate<'a> {
+    connections: &'a Connections,
+    pressure: Cell<bool>,
     active: RwLock<()>,
     until: Cell<Option<Instant>>,
     consecutive: Cell<u32>,
 }
 
-impl RequestGate {
+impl RequestGate<'_> {
     async fn enter(&self) -> io::Result<RwLockReadGuard<'_, ()>> {
         if self.until.get().is_none() {
             return interrupt::wait(self.active.read()).await;
@@ -275,7 +276,7 @@ pub(super) async fn run(
     client: &Client,
     url: &Url,
     part: &mut Partial,
-    connections: usize,
+    connections: &Connections,
     progress: &mut Progress<'_>,
     send: &impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
 ) -> io::Result<Option<(u64, Option<u64>, u64)>> {
@@ -287,10 +288,17 @@ pub(super) async fn run(
             .fold(0, u64::saturating_add);
         eprintln!("{bytes} bytes recorded. Checking server range support before resuming.");
     }
-    let gate = RequestGate::default();
+    let gate = RequestGate {
+        connections,
+        pressure: Cell::new(false),
+        active: RwLock::new(()),
+        until: Cell::new(None),
+        consecutive: Cell::new(0),
+    };
     let mut retries = 0;
     let version = loop {
         let _permit = gate.enter().await?;
+        let _request = connections.enter();
         let get = request(client, url, None).header(RANGE, "bytes=0-0");
         let result = match interrupt::wait(send(get)).await? {
             Ok(response) if response.status() == StatusCode::OK => {
@@ -328,7 +336,8 @@ pub(super) async fn run(
         saved.segments.clone()
     } else {
         part.restart(&version.target, Some(&version.tag), Some(size))?;
-        vec![Segment::default(); size.min(connections as u64) as usize]
+        let maximum = adaptive::Controller::maximum(connections.limit, size, connections.adaptive);
+        vec![Segment::default(); size.min(maximum as u64) as usize]
     };
     let pieces: Vec<_> = spans(size, &map)?
         .into_iter()
@@ -341,15 +350,6 @@ pub(super) async fn run(
         .enumerate()
         .filter_map(|(i, p)| (!p.remaining().is_empty()).then_some(i))
         .collect();
-    eprintln!(
-        "{} ranges remaining, up to {} concurrent. {offset}/{size} bytes saved.",
-        pending.len(),
-        if gate.until.get().is_some() {
-            1
-        } else {
-            connections
-        }
-    );
     progress(offset, Some(size), offset, false);
     let mut state = State {
         part,
@@ -362,14 +362,28 @@ pub(super) async fn run(
     };
     // Persist a segmented layout before any sparse writes can take place.
     state.save()?;
+    // Start measuring only after verifying saved hashes and syncing the map.
+    let mut controller = adaptive::Controller::new(connections.limit, size, connections.adaptive);
+    eprintln!(
+        "{} ranges remaining, starting with {} of {} connections. {offset}/{size} bytes saved.",
+        pending.len(),
+        if gate.until.get().is_some() {
+            1
+        } else {
+            controller.target.min(pending.len())
+        },
+        connections.limit
+    );
     let result = {
         let shared = RefCell::new(&mut state);
         let mut active = Vec::new();
         let mut announced = false;
         loop {
+            let throttled = gate.until.get().is_some();
+            let target = if throttled { 1 } else { controller.target };
             // Existing work has priority. Split only if another connection
             // would be idle, never after a host has asked us to slow down.
-            while gate.until.get().is_none() && active.len() + pending.len() < connections {
+            while !throttled && active.len() + pending.len() < target {
                 let Some((owner, extra)) = shared.borrow_mut().split_largest() else {
                     break;
                 };
@@ -385,7 +399,7 @@ pub(super) async fn run(
                 }
                 pending.push_back(extra);
             }
-            while active.len() < connections {
+            while active.len() < target {
                 let Some(index) = pending.pop_front() else {
                     break;
                 };
@@ -395,9 +409,39 @@ pub(super) async fn run(
             if active.is_empty() {
                 break Ok(true);
             }
-            match wait_for_slot(&mut active).await {
-                Ok(true) => continue,
-                other => break other,
+            tokio::select! {
+                biased;
+                result = wait_for_slot(&mut active) => match result {
+                    Ok(true) => continue,
+                    other => break other,
+                },
+                _ = sleep_until(controller.deadline()), if connections.adaptive && controller.maximum > 1 && !throttled => {
+                    if gate.until.get().is_some() {
+                        continue;
+                    }
+                    let received = shared.borrow().received;
+                    let pressure = gate.pressure.replace(false);
+                    if let Some(reason) = controller.sample(
+                        received - offset, size - received, connections.active(), pressure,
+                        crate::bandwidth::bytes_per_second(),
+                    ) {
+                        eprintln!("\nAdaptive target {} of {} ({reason}).", controller.target, connections.limit);
+                        // End unproductive trials without waiting for a very large range to
+                        // finish. On errors let the healthy transfers drain instead, and
+                        // never cancel backoff or discard a worker's retry budget.
+                        while !pressure && active.len() > controller.target {
+                            let Some(slot) = active.iter().rposition(|(index, _)| {
+                                let state = shared.borrow();
+                                let piece = &state.pieces[*index];
+                                let tail = piece.remaining();
+                                !piece.retrying && tail.end - tail.start >= MIN_SPLIT_HALF
+                            }) else { break };
+                            let (index, task) = active.swap_remove(slot);
+                            drop(task);
+                            pending.push_front(index);
+                        }
+                    }
+                }
             }
         }
     };
@@ -445,7 +489,7 @@ async fn worker(
     client: &Client,
     url: &Url,
     version: &Version,
-    gate: &RequestGate,
+    gate: &RequestGate<'_>,
     index: usize,
     send: &impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
     shared: &RefCell<&mut State<'_, '_>>,
@@ -455,12 +499,17 @@ async fn worker(
     loop {
         let permit = gate.enter().await?;
         let serial = gate.until.get().is_some();
+        let request_slot = gate.connections.enter();
         let result: Result<RangeOutcome, Failure> = async {
             let bounds = format!("{}-{}", span.start, span.end - 1);
             let get = request(client, url, None)
                 .header(RANGE, format!("bytes={bounds}"))
                 .header(IF_RANGE, &version.tag);
+            let started = Instant::now();
             let mut response = interrupt::wait(send(get)).await??;
+            if started.elapsed() >= Duration::from_secs(2) {
+                gate.pressure.set(true);
+            }
             match response.status() {
                 StatusCode::TOO_MANY_REQUESTS => {
                     gate.throttle(&response)?;
@@ -512,6 +561,7 @@ async fn worker(
             Err(Failure::Retry(io::Error::other("truncated segment"), 0))
         }
         .await;
+        drop(request_slot);
         drop(permit);
         match result {
             Ok(RangeOutcome::Throttled) => continue,
@@ -525,6 +575,7 @@ async fn worker(
             Err(failure) => {
                 // Replacing a retrying worker would reset its retry budget
                 // and could bypass a server's Retry-After instruction.
+                gate.pressure.set(true);
                 shared.borrow_mut().pieces[index].retrying = true;
                 backoff(failure, &mut retries).await?;
             }

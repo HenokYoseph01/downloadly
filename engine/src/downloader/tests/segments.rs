@@ -570,3 +570,101 @@ async fn seven_idle_slots_share_one_stalled_range_without_exceeding_the_limit() 
     assert_eq!(actual, expected);
     assert_eq!(fs::read(f.output()).unwrap(), data);
 }
+
+#[tokio::test(start_paused = true)]
+async fn adaptive_admission_starts_small_and_observes_the_server_cooldown() {
+    let data = vec![11; 8 * MIB];
+    for adaptive in [true, false] {
+        let f = Fixture::new();
+        let policy = Connections::new(8, adaptive);
+        let requests = Cell::new(0);
+        let peak = Cell::new(0);
+        let throttled = Cell::new(None);
+        let start = tokio::time::Instant::now();
+        download_with_policy(URL, &f.output(), &policy, ignore, async |builder| {
+            let (a, b) = range(builder);
+            if a == b {
+                return Ok(portion(&data, a, b));
+            }
+            let active = policy.active();
+            peak.set(peak.get().max(active));
+            requests.set(requests.get() + 1);
+            if adaptive && start.elapsed() < Duration::from_secs(1) {
+                assert!(active <= 2);
+            }
+            if let Some(at) = throttled.get() {
+                assert!(tokio::time::Instant::now() >= at + Duration::from_secs(3));
+                assert_eq!(active, 1);
+            } else if adaptive && active == 3 {
+                throttled.set(Some(tokio::time::Instant::now()));
+                return Ok(response(429)
+                    .header(RETRY_AFTER, "3")
+                    .body("")
+                    .unwrap()
+                    .into());
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            Ok(portion(&data, a, b))
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy.active(), 0);
+        assert_eq!(peak.get(), if adaptive { 3 } else { 8 });
+        assert_eq!(requests.get(), if adaptive { 9 } else { 8 });
+        assert_eq!(fs::read(f.output()).unwrap(), data);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unproductive_trial_releases_its_slot_and_keeps_the_written_prefix() {
+    let f = Fixture::new();
+    let path = f.output();
+    let policy = Connections::new(4, true);
+    let data = vec![1; 8 * MIB];
+    let transfer = download_with_policy(URL, &path, &policy, ignore, async |builder| {
+        let (a, b) = range(builder);
+        if a == b {
+            return Ok(portion(&data, a, b));
+        }
+        Ok(response(206)
+            .header(ETAG, TAG)
+            .header(CONTENT_RANGE, format!("bytes {a}-{b}/{}", data.len()))
+            .body(reqwest::Body::wrap(StalledBody(Some(
+                bytes::Bytes::copy_from_slice(&data[a..a + MIB / 4]),
+            ))))
+            .unwrap()
+            .into())
+    });
+    interrupt::JOB_STOP
+        .scope(Cell::new(false), async {
+            tokio::pin!(transfer);
+            let observe = async {
+                for (delay, active) in [(500, 2), (1000, 3), (2000, 2)] {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    assert_eq!(policy.active(), active);
+                }
+                interrupt::JOB_STOP.with(|stop| stop.set(true));
+            };
+            let (result, ()) = tokio::join!(transfer, observe);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        })
+        .await;
+    assert_eq!(policy.active(), 0);
+    let recovered = Partial::existing(&Url::parse(URL).unwrap(), &path).unwrap();
+    let segments = recovered.saved.unwrap().segments;
+    assert_eq!(
+        segments.iter().map(|s| s.written).collect::<Vec<_>>(),
+        [MIB as u64 / 4, MIB as u64 / 4, MIB as u64 / 4, 0]
+    );
+    drop(recovered.file);
+    download_with(URL, &path, 1, ignore, async |builder| {
+        let (a, b) = range(builder);
+        if a != b && a < 6 * MIB {
+            assert_eq!(a % (2 * MIB), MIB / 4);
+        }
+        Ok(portion(&data, a, b))
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), data);
+}

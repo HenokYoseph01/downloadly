@@ -265,6 +265,7 @@ mod tests {
             video_height: None,
             status: Status::Paused,
             connections: 1,
+            active_connections: None,
             priority: 0,
             bytes: 8,
             size: Some(8),

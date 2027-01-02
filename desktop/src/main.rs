@@ -33,9 +33,9 @@ async fn read_snapshot(dir: &Path, directory: PathBuf) -> Result<Snapshot> {
         Some(Reply::Status {
             pid,
             jobs,
-            supports_dynamic_ranges,
+            supports_adaptive_connections,
             ..
-        }) => (Some(jobs), (!supports_dynamic_ranges).then_some(pid)),
+        }) => (Some(jobs), (!supports_adaptive_connections).then_some(pid)),
         None => (None, None),
         _ => return Err(ManagerError::Invalid("Unexpected service status".into())),
     };

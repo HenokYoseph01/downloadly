@@ -1,9 +1,11 @@
 use crate::Preferences;
 use crate::bandwidth::{LIMITER, Limiter};
+use crate::downloader::{self, Connections};
 use crate::store::{Claim, Store};
-use crate::{Job, ManagerError, Result, download, interrupt};
+use crate::{Job, ManagerError, Result, interrupt};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +17,8 @@ pub struct DownloadManager {
     limiter: Arc<Limiter>,
     job_limit: Cell<usize>,
     notifications: Cell<bool>,
+    adaptive: Cell<bool>,
+    transfers: RefCell<HashMap<i64, Arc<Connections>>>,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +38,8 @@ impl DownloadManager {
             limiter: Arc::new(Limiter::new(prefs.speed_kbps)),
             job_limit: Cell::new(prefs.jobs),
             notifications: Cell::new(prefs.notifications),
+            adaptive: Cell::new(prefs.adaptive_connections),
+            transfers: RefCell::default(),
         })
     }
 
@@ -50,6 +56,7 @@ impl DownloadManager {
         self.limiter.set(prefs.speed_kbps);
         self.job_limit.set(prefs.jobs);
         self.notifications.set(prefs.notifications);
+        self.adaptive.set(prefs.adaptive_connections);
         Ok(())
     }
 
@@ -72,7 +79,12 @@ impl DownloadManager {
         self.store.requeue(id)
     }
     pub fn jobs(&self) -> Result<Vec<Job>> {
-        self.store.list()
+        let mut jobs = self.store.list()?;
+        let transfers = self.transfers.borrow();
+        for job in &mut jobs {
+            job.active_connections = transfers.get(&job.id).map(|t| t.active());
+        }
+        Ok(jobs)
     }
     pub fn errors(&self, id: i64) -> Result<Vec<(i64, String)>> {
         self.store.errors(id)
@@ -273,7 +285,14 @@ impl DownloadManager {
                             .await
                         }
                         None => {
-                            download(&claim.url, &claim.output, claim.connections, report).await
+                            let plan =
+                                Arc::new(Connections::new(claim.connections, self.adaptive.get()));
+                            self.transfers.borrow_mut().insert(id, plan.clone());
+                            let result =
+                                downloader::configured(&claim.url, &claim.output, &plan, report)
+                                    .await;
+                            self.transfers.borrow_mut().remove(&id);
+                            result
                         }
                     }
                 });

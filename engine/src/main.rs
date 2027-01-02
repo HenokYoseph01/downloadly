@@ -397,7 +397,7 @@ fn elapsed_text(ms: Option<u64>) -> String {
 
 fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
     println!(
-        "ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              ACTIVE TIME   OUTPUT"
+        "ID   STATUS       PRIORITY   PROGRESS   BYTES / TOTAL              ACTIVE TIME   CONNS   OUTPUT"
     );
     for job in jobs {
         if command == "history" && !job.status.is_terminal() {
@@ -419,14 +419,18 @@ fn print_jobs(command: &str, jobs: Vec<linuxidm::Job>) {
             _ => "-".into(),
         };
         let err = job.error.map(|s| format!(" ({s})")).unwrap_or_default();
+        let conns = job
+            .active_connections
+            .map_or_else(|| "-".to_owned(), |n| format!("{n}/{}", job.connections));
         println!(
-            "{:<4} {:<12} {:<10} {:<10} {:<26} {:<13} {}{}",
+            "{:<4} {:<12} {:<10} {:<10} {:<26} {:<13} {:<7} {}{}",
             job.id,
             status,
             job.priority,
             percentage,
             format!("{} / {size}", job.bytes),
             elapsed_text(job.elapsed_ms),
+            conns,
             job.output.display(),
             err
         );

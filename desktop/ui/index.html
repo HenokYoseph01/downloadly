@@ -171,7 +171,7 @@
         </div>
         <div class="pair">
           <label
-            >Connections<input id="connections" type="number" required min="1" max="16" value="1"
+            >Connection limit<input id="connections" type="number" required min="1" max="16" value="8"
           /></label>
           <label hidden>Video quality<select id="quality" disabled></select></label>
           <label
@@ -218,12 +218,21 @@
         </div>
         <div class="pair">
           <label
-            >Connections per file<input id="default-connections" type="number" required min="1" max="16"
+            >Max connections per file<input
+              id="default-connections"
+              type="number"
+              required
+              min="1"
+              max="16"
           /></label>
           <label
             >Simultaneous downloads<input id="job-limit" type="number" required min="1" max="16"
           /></label>
         </div>
+        <label class="toggle">
+          <span>Adaptive connections<small id="adaptive-hint"></small></span>
+          <input id="adaptive" type="checkbox" role="switch" aria-describedby="adaptive-hint" />
+        </label>
         <label class="speed-setting"
           ><span>Speed limit <small>Shared across active jobs. 0 means unlimited.</small></span>
           <span class="units"
