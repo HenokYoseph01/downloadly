@@ -239,7 +239,14 @@ fn color_themes_round_trip_and_older_settings_default_to_mint() {
     let old: Preferences = serde_json::from_str(r#"{"accent":"rose"}"#).unwrap();
     assert_eq!(old.accent, Accent::Rose);
     assert!(serde_json::from_str::<Preferences>(r#"{"accent":"unknown"}"#).is_err());
-    for color in ["mint", "ocean", "iris", "rose", "crimson", "amber", "lime"] {
+    for key in ["color_theme", "accent"] {
+        let old: Preferences = serde_json::from_value(serde_json::json!({key:"crimson"})).unwrap();
+        assert_eq!(old.accent, Accent::Wine);
+        assert_eq!(serde_json::to_value(old).unwrap()["color_theme"], "wine");
+    }
+    for color in [
+        "mint", "ocean", "iris", "rose", "wine", "amber", "lime", "tropical", "teal", "vintage",
+    ] {
         prefs.accent = serde_json::from_value(serde_json::json!(color)).unwrap();
         let encoded = serde_json::to_value(&prefs).unwrap();
         assert_eq!(encoded["color_theme"], color);

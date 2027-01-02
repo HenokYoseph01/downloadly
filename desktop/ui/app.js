@@ -1,6 +1,8 @@
 'use strict'
 const $ = (selector) => document.querySelector(selector)
 const shapes = {
+  left: 'M15 6 9 12l6 6',
+  right: 'm9 6 6 6-6 6',
   trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
   links: 'M8 6h13M8 12h13M8 18h13M3 6h.3M3 12h.3M3 18h.3',
   copy: 'M8 8h12v13H8zM4 16V3h12',
@@ -550,6 +552,8 @@ async function loadPreferences(show = false) {
     for (const key of ['light', 'notifications', 'tray']) $('#' + key).checked = config[key]
     $('#preferences .message').hidden = true
     prefs.showModal()
+    $('.preference-fields').scrollTop = 0
+    centerTheme('instant')
   } catch (e) {
     notify(e)
   }

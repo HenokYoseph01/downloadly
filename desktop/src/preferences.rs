@@ -150,17 +150,19 @@ async fn persist(dir: &Path, preferences: Preferences) -> linuxidm::Result<()> {
     // Desktop-only preferences never require an IPC call. A legacy worker
     // can't accept Configure, so its successor loads the saved settings.
     if live_change
-        && matches!(
-            daemon::call(dir, &Request::Status).await?,
-            Some(Reply::Status {
-                supports_preferences: true,
-                ..
-            })
-        )
+        && let Some(Reply::Status {
+            supports_preferences: true,
+            supports_palettes,
+            ..
+        }) = daemon::call(dir, &Request::Status).await?
     {
-        let request = Request::Configure {
-            preferences: preferences.clone(),
-        };
+        // Older workers reject unknown colors. Send a compatible value for
+        // the live update, then persist the actual selection below.
+        let mut live = preferences.clone();
+        if !supports_palettes {
+            live.accent = linuxidm::Accent::Mint;
+        }
+        let request = Request::Configure { preferences: live };
         match daemon::call(dir, &request).await? {
             Some(Reply::Ok) | None => (),
             _ => {
@@ -170,7 +172,6 @@ async fn persist(dir: &Path, preferences: Preferences) -> linuxidm::Result<()> {
             }
         }
     }
-    // Older Configure handlers ignore the new color_theme field.
     if manager.preferences()? != preferences {
         manager.save_preferences(&preferences)?;
     }

@@ -98,10 +98,14 @@ them across restarts. A new installation uses the dark theme, adaptive
 connections with a maximum of eight per file, two simultaneous downloads
 and unlimited speed. Existing connection limits are preserved.
 
-- **Color theme** offers Mint, Ocean, Iris, Rose, Crimson, Amber and Lime.
-  Each color has a lighter shade for dark mode and a deeper shade for light
-  mode. Toggle **Light theme** to preview both. **Cancel** or Escape
-  restores the saved look.
+- **Color theme** includes Mint, Wine Red, Tropical & Sunset, Teal, Coral &
+  Gray, Vintage Warmth, Ocean, Iris, Rose, Amber and Lime. Saved Crimson
+  selections open as Wine Red. Scroll over the preview cards or use the
+  arrow buttons to browse. Select a card to preview it, or focus the
+  selected card and use the arrow keys. **Light theme** switches between
+  light and dark previews. The animations respect reduced motion.
+  **Cancel** or Escape restores the saved look. After saving, the floating
+  video button uses the same colors the next time you hover over a video.
 - The default folder and connection limit prefill the new download form.
   The CLI uses the limit unless you pass `--connections`.
   **Adaptive connections** is enabled by default. A limit of 1 keeps a

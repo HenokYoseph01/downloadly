@@ -76,6 +76,8 @@ pub enum Reply {
         supports_dynamic_ranges: bool,
         #[serde(default)]
         supports_adaptive_connections: bool,
+        #[serde(default)]
+        supports_palettes: bool,
     },
     Added {
         id: i64,
@@ -259,6 +261,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             supports_youtube: true,
             supports_dynamic_ranges: true,
             supports_adaptive_connections: true,
+            supports_palettes: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),

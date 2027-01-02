@@ -209,12 +209,12 @@ fn appearance_only_exposes_saved_colors_and_works_offline() {
     let profile = Profile::new("appearance");
     let db = profile.db();
     let mut prefs = db.preferences().unwrap();
-    prefs.accent = linuxidm::Accent::Crimson;
+    prefs.accent = linuxidm::Accent::Wine;
     prefs.light = true;
     db.save_preferences(&prefs).unwrap();
     assert_eq!(
         profile.send(&[CHROME], json!({"cmd":"appearance"})),
-        json!({"ok":true,"accent":"crimson","light":true})
+        json!({"ok":true,"accent":"wine","light":true})
     );
     assert!(!profile.0.join("linuxidm/control.sock").exists());
 }

@@ -326,14 +326,14 @@ test('appearance relay omits URLs and checks exclusions before requesting the de
 })
 
 test('the floating button uses every desktop dark and light accent pair', () => {
-  const css = fs.readFileSync(__dirname + '/../desktop/ui/style.css', 'utf8')
+  const css = fs.readFileSync(__dirname + '/../desktop/ui/themes.css', 'utf8')
   const js = fs.readFileSync(__dirname + '/extension/overlay.js', 'utf8')
   const pairs = [
     ...css.matchAll(
       /data-accent='(\w+)'\] \{\s+--dark-color: (#[\da-f]+);\s+--light-color: (#[\da-f]+);/g,
     ),
   ]
-  assert.equal(pairs.length, 7)
+  assert.equal(pairs.length, 10)
   for (const [, accent, dark, light] of pairs)
     assert.ok(js.includes(accent + ": ['" + dark + "', '" + light + "']"))
 })

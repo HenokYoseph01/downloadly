@@ -10,9 +10,13 @@ pub enum Accent {
     Ocean,
     Iris,
     Rose,
-    Crimson,
+    #[serde(alias = "crimson")]
+    Wine,
     Amber,
     Lime,
+    Tropical,
+    Teal,
+    Vintage,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

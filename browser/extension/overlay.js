@@ -47,7 +47,10 @@
     ocean: ['#70bcff', '#125fba'],
     iris: ['#b69aff', '#6841c4'],
     rose: ['#ff97c7', '#ad2067'],
-    crimson: ['#ff6378', '#b30c35'],
+    wine: ['#922447', '#82173b'],
+    tropical: ['#ffb044', '#a44404'],
+    teal: ['#60d6c9', '#006f69'],
+    vintage: ['#e7bd8b', '#673e27'],
     amber: ['#ffbf62', '#925000'],
     lime: ['#b2e471', '#406c15'],
   }
@@ -58,9 +61,11 @@
     pendingTheme = true
     try {
       const theme = await browserApi.runtime.sendMessage({ linuxidm: { cmd: 'appearance' } })
-      if (!theme?.ok || !Object.hasOwn(palette, theme.accent)) return
+      const accent = theme?.accent === 'crimson' ? 'wine' : theme?.accent
+      if (!theme?.ok || !Object.hasOwn(palette, accent)) return
       panel.classList.toggle('light', theme.light === true)
-      panel.style.setProperty('--accent', palette[theme.accent][theme.light ? 1 : 0])
+      panel.style.setProperty('--accent', palette[accent][theme.light ? 1 : 0])
+      panel.style.setProperty('--on-accent', accent === 'wine' ? '#fff' : '')
     } catch {
       // Keep the last usable theme when the native host is offline.
     } finally {
