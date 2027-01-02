@@ -7,6 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+const MAX_METADATA_BYTES: u64 = 65536;
+
 // Sidecars omit URLs and credentials. A redirect target can change
 // independently of the original URL, and ETags are scoped to a resource.
 pub fn fingerprint(url: &Url) -> Vec<u8> {
@@ -15,6 +17,9 @@ pub fn fingerprint(url: &Url) -> Vec<u8> {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Segment {
+    /// Exclusive end, in file order. Older sidecars used equal partitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
     pub written: u64,
     pub hash: Vec<u8>,
 }
@@ -128,7 +133,7 @@ impl Partial {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&sidecar)
                 .map_err(|_| invalid())?;
-            if !state.metadata()?.is_file() || state.metadata()?.len() > 65536 {
+            if !state.metadata()?.is_file() || state.metadata()?.len() > MAX_METADATA_BYTES {
                 return Err(invalid());
             }
             let metadata: Metadata = serde_json::from_reader(state).map_err(|_| invalid())?;
@@ -284,6 +289,9 @@ impl Partial {
     }
 
     fn write_metadata(&self, data: &[u8]) -> io::Result<()> {
+        if data.len() as u64 > MAX_METADATA_BYTES {
+            return Err(io::Error::other("resume metadata exceeds size limit"));
+        }
         let tmp = self
             .sidecar
             .with_extension(format!("json.{}.tmp", std::process::id()));

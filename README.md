@@ -81,7 +81,7 @@ timing starts with their first attempt after the upgrade.
 ### Background service updates
 
 The desktop applies settings live when the running service supports them.
-If it finds an older service without current stream support, it waits for all running
+If it finds a service without dynamic range support, it waits for all running
 and queued downloads to finish or be paused, then replaces the service using
 the updated desktop executable. This continues even if you close the window.
 You can save preferences while waiting. Paused jobs stay paused and a stopped
@@ -521,8 +521,31 @@ range or cannot provide a usable validator and size, the engine falls back
 to a single transfer. A server may throttle parallel requests. Higher limits
 can increase overhead and do not guarantee higher speeds.
 
-Workers write directly to non-overlapping positions in the same partial file.
-Each retries its own missing suffix. Progress, speed and ETA combine all workers.
+### Dynamic range redistribution
+
+Workers write to separate parts of the same partial file. When a connection
+becomes idle, it takes a waiting range first. If none are waiting, LinuxIDM
+finds the largest eligible unfinished range, closes its request and splits
+the unwritten part in half. Both halves use the same file version. Bytes
+already written stay in place and count toward progress once.
+
+This happens automatically on range downloads with at least two connections.
+Each new half must be at least 1 MiB. A file can have up to 96 pieces, with
+at most the selected number of connections active. A worker that needed a
+retry keeps its range and retry budget for the rest of the attempt. Extra
+requests can add overhead on high-latency links.
+
+Try the local demo from the repository root. It starts a temporary server
+and a separate queue, stalls one response after 512 KiB and checks the
+replacement requests and every byte in the resulting 6 MiB file.
+
+```sh
+cargo build --locked --manifest-path engine/Cargo.toml
+python3 engine/redistribution_demo.py
+```
+
+### Rate limits and integrity
+
 After HTTP 429, workers share one cooldown. Active transfers can finish while
 new requests wait for the longest applicable Retry-After delay. The remaining
 ranges run one at a time. If the download stops, rerun the original command
@@ -562,10 +585,11 @@ unchanged.
 Single-stream transfers resume at the file length and stay single-stream.
 Segmented transfers can leave gaps in the partial file, so the apparent file
 size is **not** the downloaded byte count. The JSON file also records each
-range's progress and SHA-256. LinuxIDM saves this map every 16 MiB, on a
-handled interruption and at completion. After an abrupt exit it may fetch
-uncheckpointed bytes again. On restart, the saved layout stays fixed and
-`--connections` limits how many unfinished ranges can run at once.
+range's exclusive end offset, progress and SHA-256. LinuxIDM saves this map
+every 16 MiB, on a handled interruption and at completion. After an abrupt
+exit it may fetch uncheckpointed bytes again. The engine still reads older
+equal-sized layouts. On resume, it validates the saved ranges before sharing
+remaining work across up to `--connections` workers.
 
 - Resume needs a strong ETag and HTTP range support. Without a strong ETag,
   LinuxIDM warns that it will restart from zero and discards incomplete data

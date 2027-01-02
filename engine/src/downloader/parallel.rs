@@ -1,11 +1,14 @@
 use super::*;
 use crate::partial::{Segment, strong};
-use futures_util::{StreamExt, stream};
 use ring::digest::{Context, SHA256};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs::File;
+use std::future::poll_fn;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+use std::pin::Pin;
+use std::task::Poll;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::time::{Instant, sleep_until};
 
@@ -101,9 +104,39 @@ pub(super) async fn probe(response: Response) -> Result<Option<Version>, Failure
     Ok((bytes == 1).then_some(version))
 }
 
-pub(super) fn spans(size: u64, count: usize) -> Vec<Range<u64>> {
-    let boundary = |i: usize| ((size as u128 * i as u128) / count as u128) as u64;
-    (0..count).map(|i| boundary(i)..boundary(i + 1)).collect()
+// Bound request churn and keep even a two-identity refresh checkpoint
+// within the sidecar size limit. Concurrency is independent of piece count.
+const MAX_PIECES: usize = 96;
+const MIN_SPLIT_HALF: u64 = 1024 * 1024;
+
+pub(super) fn spans(size: u64, map: &[Segment]) -> io::Result<Vec<Range<u64>>> {
+    let invalid = || io::Error::other("invalid saved segment layout");
+    let count = map.len();
+    if count == 0 || count > MAX_PIECES || count as u64 > size {
+        return Err(invalid());
+    }
+    let legacy = map[0].end.is_none();
+    if legacy && count > crate::MAX_CONNECTIONS {
+        return Err(invalid());
+    }
+    let mut start = 0;
+    let mut ranges = Vec::with_capacity(count);
+    for (i, entry) in map.iter().enumerate() {
+        let end = match (legacy, entry.end) {
+            (true, None) => (size as u128 * (i + 1) as u128 / count as u128) as u64,
+            (false, Some(end)) => end,
+            _ => return Err(invalid()),
+        };
+        if end <= start || end > size || entry.written > end - start {
+            return Err(invalid());
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    if start != size {
+        return Err(invalid());
+    }
+    Ok(ranges)
 }
 
 fn hash_prefix(file: &File, start: u64, len: u64) -> io::Result<Context> {
@@ -124,20 +157,23 @@ struct Piece {
     span: Range<u64>,
     written: u64,
     hash: Context,
+    retrying: bool,
 }
 
 impl Piece {
+    fn remaining(&self) -> Range<u64> {
+        self.span.start + self.written..self.span.end
+    }
+
     fn checkpoint(&self) -> Segment {
         Segment {
+            end: Some(self.span.end),
             written: self.written,
             hash: self.hash.clone().finish().as_ref().to_vec(),
         }
     }
 
     fn restore(file: &File, span: Range<u64>, saved: &Segment) -> io::Result<Self> {
-        if saved.written > span.end - span.start {
-            return Err(io::Error::other("invalid saved segment length"));
-        }
         let hash = hash_prefix(file, span.start, saved.written)?;
         if saved.written > 0 && hash.clone().finish().as_ref() != saved.hash {
             return Err(io::Error::other("saved segment checksum mismatch"));
@@ -145,6 +181,7 @@ impl Piece {
         Ok(Self {
             span,
             written: saved.written,
+            retrying: false,
             hash,
         })
     }
@@ -179,9 +216,39 @@ impl State<'_, '_> {
         Ok(())
     }
 
+    // The scheduler is the only code allowed to change ownership. Keep
+    // indices stable for other workers and leave the saved prefix untouched.
+    fn split_largest(&mut self) -> Option<(usize, usize)> {
+        if self.pieces.len() >= MAX_PIECES {
+            return None;
+        }
+        let (index, piece) = self
+            .pieces
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, p)| !p.retrying)
+            .max_by_key(|(_, p)| p.span.end - p.span.start - p.written)?;
+        let tail = piece.remaining();
+        let half = (tail.end - tail.start) / 2;
+        if half < MIN_SPLIT_HALF {
+            return None;
+        }
+        let mid = tail.start + half;
+        piece.span.end = mid;
+        let new_index = self.pieces.len();
+        self.pieces.push(Piece {
+            span: mid..tail.end,
+            written: 0,
+            hash: Context::new(&SHA256),
+            retrying: false,
+        });
+        Some((index, new_index))
+    }
+
     fn save(&mut self) -> io::Result<()> {
-        self.part
-            .checkpoint(self.pieces.iter().map(Piece::checkpoint).collect())?;
+        let mut segments: Vec<_> = self.pieces.iter().map(Piece::checkpoint).collect();
+        segments.sort_unstable_by_key(|s| s.end);
+        self.part.checkpoint(segments)?;
         self.checkpoint_at = self.received;
         Ok(())
     }
@@ -263,32 +330,25 @@ pub(super) async fn run(
         part.restart(&version.target, Some(&version.tag), Some(size))?;
         vec![Segment::default(); size.min(connections as u64) as usize]
     };
-    if map.is_empty() || map.len() > crate::MAX_CONNECTIONS || map.len() as u64 > size {
-        return Err(io::Error::other("invalid saved segment count"));
-    }
-    let pieces: Vec<_> = spans(size, map.len())
+    let pieces: Vec<_> = spans(size, &map)?
         .into_iter()
         .zip(&map)
         .map(|(span, saved)| Piece::restore(&part.file, span, saved))
         .collect::<io::Result<_>>()?;
     let offset = pieces.iter().map(|p| p.written).sum();
-    let jobs: Vec<_> = pieces
+    let mut pending: VecDeque<_> = pieces
         .iter()
         .enumerate()
-        .filter_map(|(index, p)| {
-            let start = p.span.start + p.written;
-            (start < p.span.end).then_some((index, start..p.span.end))
-        })
+        .filter_map(|(i, p)| (!p.remaining().is_empty()).then_some(i))
         .collect();
     eprintln!(
         "{} ranges remaining, up to {} concurrent. {offset}/{size} bytes saved.",
-        jobs.len(),
+        pending.len(),
         if gate.until.get().is_some() {
             1
         } else {
             connections
         }
-        .min(jobs.len())
     );
     progress(offset, Some(size), offset, false);
     let mut state = State {
@@ -304,20 +364,40 @@ pub(super) async fn run(
     state.save()?;
     let result = {
         let shared = RefCell::new(&mut state);
-        let workers = stream::iter(jobs)
-            .map(|(index, span)| {
-                let shared = &shared;
-                worker(client, url, &version, &gate, span, send, move |chunk| {
-                    shared.borrow_mut().write(index, chunk)
-                })
-            })
-            .buffer_unordered(connections);
-        tokio::pin!(workers);
+        let mut active = Vec::new();
+        let mut announced = false;
         loop {
-            match workers.next().await {
-                None => break Ok(true),
-                Some(Ok(true)) => continue,
-                Some(other) => break other,
+            // Existing work has priority. Split only if another connection
+            // would be idle, never after a host has asked us to slow down.
+            while gate.until.get().is_none() && active.len() + pending.len() < connections {
+                let Some((owner, extra)) = shared.borrow_mut().split_largest() else {
+                    break;
+                };
+                if !announced {
+                    eprintln!("\nRedistributing remaining bytes across idle connections.");
+                    announced = true;
+                }
+                // Drop the original response before issuing either shorter
+                // request. No worker can write during this synchronous step.
+                if let Some(slot) = active.iter().position(|(index, _)| *index == owner) {
+                    drop(active.swap_remove(slot));
+                    pending.push_back(owner);
+                }
+                pending.push_back(extra);
+            }
+            while active.len() < connections {
+                let Some(index) = pending.pop_front() else {
+                    break;
+                };
+                let task = worker(client, url, &version, &gate, index, send, &shared);
+                active.push((index, Box::pin(task)));
+            }
+            if active.is_empty() {
+                break Ok(true);
+            }
+            match wait_for_slot(&mut active).await {
+                Ok(true) => continue,
+                other => break other,
             }
         }
     };
@@ -331,6 +411,30 @@ pub(super) async fn run(
     Ok(Some((size, Some(size), offset)))
 }
 
+// Poll the bounded set together so multiple completions in one turn
+// are handled before redistributing any work. Preserve each pending future.
+async fn wait_for_slot<F: Future<Output = io::Result<bool>>>(
+    active: &mut Vec<(usize, Pin<Box<F>>)>,
+) -> io::Result<bool> {
+    poll_fn(|cx| {
+        let before = active.len();
+        let mut slot = 0;
+        while slot < active.len() {
+            match active[slot].1.as_mut().poll(cx) {
+                Poll::Pending => slot += 1,
+                Poll::Ready(Ok(true)) => drop(active.swap_remove(slot)),
+                Poll::Ready(other) => return Poll::Ready(other),
+            }
+        }
+        if active.len() == before {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(true))
+        }
+    })
+    .await
+}
+
 enum RangeOutcome {
     Complete,
     Throttled,
@@ -342,10 +446,11 @@ async fn worker(
     url: &Url,
     version: &Version,
     gate: &RequestGate,
-    mut span: Range<u64>,
+    index: usize,
     send: &impl AsyncFn(RequestBuilder) -> reqwest::Result<Response>,
-    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+    shared: &RefCell<&mut State<'_, '_>>,
 ) -> io::Result<bool> {
+    let mut span = shared.borrow().pieces[index].remaining();
     let mut retries = 0;
     loop {
         let permit = gate.enter().await?;
@@ -396,7 +501,7 @@ async fn worker(
                 let mut remaining = &chunk[..];
                 while !remaining.is_empty() {
                     let count = crate::bandwidth::grant(remaining.len()).await?;
-                    write(&remaining[..count])?;
+                    shared.borrow_mut().write(index, &remaining[..count])?;
                     remaining = &remaining[count..];
                     span.start += count as u64;
                 }
@@ -417,7 +522,12 @@ async fn worker(
                 }
                 return Ok(true);
             }
-            Err(failure) => backoff(failure, &mut retries).await?,
+            Err(failure) => {
+                // Replacing a retrying worker would reset its retry budget
+                // and could bypass a server's Retry-After instruction.
+                shared.borrow_mut().pieces[index].retrying = true;
+                backoff(failure, &mut retries).await?;
+            }
         }
     }
 }

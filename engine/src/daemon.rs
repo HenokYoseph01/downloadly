@@ -72,6 +72,8 @@ pub enum Reply {
         supports_stream_resume: bool,
         #[serde(default)]
         supports_youtube: bool,
+        #[serde(default)]
+        supports_dynamic_ranges: bool,
     },
     Added {
         id: i64,
@@ -253,6 +255,7 @@ async fn handle(mut stream: UnixStream, manager: &DownloadManager) -> Option<Uni
             supports_video: true,
             supports_stream_resume: true,
             supports_youtube: true,
+            supports_dynamic_ranges: true,
         },
         Some(request) => request.execute(manager).unwrap_or_else(|e| Reply::Error {
             message: e.to_string(),
@@ -469,7 +472,7 @@ async fn legacy_limit(dir: &Path, pid: u32) -> Result<Option<usize>> {
         Some(Reply::Status {
             pid: actual,
             jobs,
-            supports_youtube: false,
+            supports_dynamic_ranges: false,
             ..
         }) if actual == pid => Some(jobs),
         _ => None,

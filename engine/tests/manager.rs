@@ -270,9 +270,21 @@ fn reply_range(listener: &TcpListener, requested: &str, span: &str, body: &str, 
 
 #[test]
 fn refresh_verifies_all_saved_ranges_then_resumes_same_job() {
-    for segmented in [false, true] {
+    for (segmented, split) in [(false, false), (true, false), (true, true)] {
         let f = Fixture::new();
         seed_refresh(&f, segmented);
+        if split {
+            // The middle piece is unwritten. Refresh must still locate the
+            // last saved prefix at byte 5 instead of using equal thirds.
+            let path = f.0.join("file.part.json");
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let map = meta["segments"].as_array_mut().unwrap();
+            map[0]["end"] = 2.into();
+            map[1]["end"] = 10.into();
+            map.insert(1, serde_json::json!({"end":5,"written":0,"hash":[]}));
+            fs::write(path, meta.to_string()).unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://{}/fresh?token=private",

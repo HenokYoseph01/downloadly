@@ -38,14 +38,10 @@ pub(crate) async fn verify(
     if saved.segments.is_empty() {
         ranges.push((0, part.offset()?, None));
     } else {
-        let count = saved.segments.len();
-        if count > crate::MAX_CONNECTIONS || count as u64 > size {
-            return Err(mismatch());
-        }
-        for (span, segment) in spans(size, count).into_iter().zip(&saved.segments) {
-            if segment.written > span.end - span.start {
-                return Err(mismatch());
-            }
+        for (span, segment) in spans(size, &saved.segments)?
+            .into_iter()
+            .zip(&saved.segments)
+        {
             if segment.written > 0 {
                 ranges.push((span.start, segment.written, Some(&segment.hash)));
             }
